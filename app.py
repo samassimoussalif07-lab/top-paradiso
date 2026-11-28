@@ -94,6 +94,25 @@ def init_sqlite_db():
             Raison TEXT
         )
     ''')
+    # Corrections manuelles du cumul de CA (une valeur forcée par mois)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS cumul_ca_corrections (
+            Mois TEXT PRIMARY KEY,
+            Cumul REAL,
+            Note TEXT,
+            Date_Modif TEXT
+        )
+    ''')
+    # File d'attente des écritures SheetDB non abouties (mode hors ligne)
+    c.execute('''
+        CREATE TABLE IF NOT EXISTS sync_queue (
+            qid INTEGER PRIMARY KEY AUTOINCREMENT,
+            method TEXT,
+            url TEXT,
+            payload TEXT,
+            created TEXT
+        )
+    ''')
     conn.commit()
     conn.close()
 
@@ -254,6 +273,19 @@ def sync_sqlite_from_df(df: pd.DataFrame, onglet: str):
                     str(row_dict.get("Statut", "")),
                     str(row_dict.get("Raison", ""))
                 ))
+        elif onglet == "cumul_ca_corrections":
+            for _, row in df.iterrows():
+                row_dict = row.to_dict()
+                m_val = str(row_dict.get("Mois", "")).strip()
+                if not m_val: continue
+                try:
+                    cumul_val = float(str(row_dict.get("Cumul", 0) or 0).replace(" ", "").replace(",", "."))
+                except Exception:
+                    continue
+                conn.execute('''
+                    INSERT OR REPLACE INTO cumul_ca_corrections (Mois, Cumul, Note, Date_Modif)
+                    VALUES (?, ?, ?, ?)
+                ''', (m_val, cumul_val, str(row_dict.get("Note", "") or ""), str(row_dict.get("Date_Modif", "") or "")))
         conn.commit()
     except Exception as ex:
         pass
@@ -270,8 +302,70 @@ def charger_sqlite(onglet: str) -> pd.DataFrame:
     finally:
         conn.close()
 
+# --- FILE D'ATTENTE DE SYNCHRONISATION (écritures SheetDB échouées) ---
+def _envoyer_api(method: str, url: str, payload=None):
+    """Envoie une requête à SheetDB. Retourne la réponse si succès (2xx), sinon None."""
+    try:
+        r = st.session_state.api_session.request(method, url, json=payload, timeout=5)
+        if 200 <= r.status_code < 300 or (method == "DELETE" and r.status_code == 404):
+            return r
+    except Exception:
+        pass
+    return None
+
+def nb_en_attente() -> int:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM sync_queue").fetchone()[0]
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+def _mettre_en_attente(method: str, url: str, payload):
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("INSERT INTO sync_queue (method, url, payload, created) VALUES (?, ?, ?, ?)",
+                     (method, url, json.dumps(payload, ensure_ascii=False, default=str),
+                      datetime.now(CONFIG["TZ_BF"]).strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+    finally:
+        conn.close()
+
+def rejouer_file_attente() -> int:
+    """Renvoie les écritures en attente dans l'ordre. S'arrête au premier échec. Retourne le nombre restant."""
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        rows = conn.execute("SELECT qid, method, url, payload FROM sync_queue ORDER BY qid").fetchall()
+        for qid, method, url, payload in rows:
+            if _envoyer_api(method, url, json.loads(payload) if payload else None) is None:
+                break
+            conn.execute("DELETE FROM sync_queue WHERE qid = ?", (qid,))
+            conn.commit()
+        return conn.execute("SELECT COUNT(*) FROM sync_queue").fetchone()[0]
+    except Exception:
+        return -1
+    finally:
+        conn.close()
+
+def _ecrire_api(method: str, url: str, payload) -> bool:
+    """Écrit vers SheetDB en respectant l'ordre de la file. Met en attente si échec. Retourne True si envoyé."""
+    if nb_en_attente() > 0:
+        _mettre_en_attente(method, url, payload)
+        envoye = (rejouer_file_attente() == 0)
+    else:
+        envoye = _envoyer_api(method, url, payload) is not None
+        if not envoye:
+            _mettre_en_attente(method, url, payload)
+    if not envoye:
+        st.toast("⚠️ Connexion SheetDB indisponible : enregistré en local, synchronisation automatique dès le retour du réseau.", icon="📴")
+    return envoye
+
 @st.cache_data(ttl=5)
 def charger(onglet: str) -> pd.DataFrame:
+    # Tant que des écritures locales ne sont pas remontées, la base locale fait foi
+    if nb_en_attente() > 0 and rejouer_file_attente() != 0:
+        return charger_sqlite(onglet)
     try:
         r = st.session_state.api_session.get(f"{CONFIG['API_URL']}?sheet={onglet}", timeout=5)
         if r.status_code == 200:
@@ -284,13 +378,14 @@ def charger(onglet: str) -> pd.DataFrame:
         return charger_sqlite(onglet)
 
 def sauver(ligne: dict, onglet: str) -> bool:
-    df_single = pd.DataFrame([ligne])
-    sync_sqlite_from_df(df_single, onglet)
+    """Retourne True si la ligne est enregistrée localement (et envoyée ou mise en file d'attente)."""
     try:
-        r = st.session_state.api_session.post(f"{CONFIG['API_URL']}?sheet={onglet}", json={"data": [ligne]}, timeout=5)
-        return True
+        sync_sqlite_from_df(pd.DataFrame([ligne]), onglet)
     except Exception:
-        return True
+        st.error("❌ Échec de l'enregistrement local.")
+        return False
+    _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet={onglet}", {"data": [ligne]})
+    return True
 
 def patch_sejour(id_sej: str, patch_data: dict) -> bool:
     conn = sqlite3.connect(DB_PATH)
@@ -300,19 +395,13 @@ def patch_sejour(id_sej: str, patch_data: dict) -> bool:
         conn.execute(f"UPDATE sejours SET {set_clauses} WHERE id = ?", values)
         conn.commit()
     except Exception:
-        pass
+        st.error("❌ Échec de la mise à jour locale.")
+        return False
     finally:
         conn.close()
 
-    try:
-        res = st.session_state.api_session.patch(
-            f"{CONFIG['API_URL']}/id/{id_sej}?sheet=sejours",
-            json={"data": patch_data},
-            timeout=5
-        )
-        return True
-    except Exception:
-        return True
+    _ecrire_api("PATCH", f"{CONFIG['API_URL']}/id/{urllib.parse.quote(str(id_sej))}?sheet=sejours", {"data": patch_data})
+    return True
 
 def supprimer_ligne(onglet: str, colonne: str, valeur: str) -> bool:
     conn = sqlite3.connect(DB_PATH)
@@ -320,14 +409,12 @@ def supprimer_ligne(onglet: str, colonne: str, valeur: str) -> bool:
         conn.execute(f"DELETE FROM {onglet} WHERE {colonne} = ?", (valeur,))
         conn.commit()
     except Exception:
-        pass
+        st.error("❌ Échec de la suppression locale.")
+        return False
     finally:
         conn.close()
 
-    try:
-        st.session_state.api_session.delete(f"{CONFIG['API_URL']}/{colonne}/{valeur}?sheet={onglet}", timeout=5)
-    except Exception:
-        pass
+    _ecrire_api("DELETE", f"{CONFIG['API_URL']}/{colonne}/{urllib.parse.quote(str(valeur))}?sheet={onglet}", None)
     return True
 
 def actualiser_maintenance(appartement: str, statut: str, raison: str) -> bool:
@@ -341,15 +428,103 @@ def actualiser_maintenance(appartement: str, statut: str, raison: str) -> bool:
     finally:
         conn.close()
 
-    url = f"{CONFIG['API_URL']}/Appartement/{appartement}?sheet=maintenance"
+    url = f"{CONFIG['API_URL']}/Appartement/{urllib.parse.quote(appartement)}?sheet=maintenance"
     payload = {"data": {"Statut": statut, "Raison": raison}}
-    try:
-        res = st.session_state.api_session.patch(url, json=payload, timeout=5)
-        if res.status_code not in [200, 204]:
-            sauver({"Appartement": appartement, "Statut": statut, "Raison": raison}, "maintenance")
-    except Exception:
-        sauver({"Appartement": appartement, "Statut": statut, "Raison": raison}, "maintenance")
+    ligne = {"Appartement": appartement, "Statut": statut, "Raison": raison}
+    if nb_en_attente() > 0:
+        _ecrire_api("PATCH", url, payload)
+        return True
+    res = _envoyer_api("PATCH", url, payload)
+    if res is None:
+        _ecrire_api("PATCH", url, payload)  # réseau KO -> file d'attente
+    else:
+        try:
+            maj = int(res.json().get("updated", 1))
+        except Exception:
+            maj = 1
+        if maj == 0:  # ligne inexistante côté SheetDB -> création
+            _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet=maintenance", {"data": [ligne]})
     return True
+
+
+# --- CUMUL DU CHIFFRE D'AFFAIRES (avec corrections manuelles) ---
+def charger_corrections_cumul() -> dict:
+    df = charger("cumul_ca_corrections")
+    res = {}
+    if df is None or df.empty or "Mois" not in df.columns:
+        return res
+    for _, r in df.iterrows():
+        m = str(r.get("Mois", "")).strip()
+        if not m:
+            continue
+        try:
+            val = float(str(r.get("Cumul", 0) or 0).replace(" ", "").replace(",", "."))
+        except Exception:
+            continue
+        res[m] = {"cumul": val, "note": str(r.get("Note", "") or ""), "date": str(r.get("Date_Modif", "") or "")}
+    return res
+
+def enregistrer_correction_cumul(mois: str, valeur: float, note: str):
+    ligne = {"Mois": mois, "Cumul": float(valeur), "Note": note,
+             "Date_Modif": datetime.now(CONFIG["TZ_BF"]).strftime("%d/%m/%Y %H:%M")}
+    sync_sqlite_from_df(pd.DataFrame([ligne]), "cumul_ca_corrections")
+    # Remplacement complet côté SheetDB (supprime l'ancienne ligne du mois puis recrée) :
+    # fonctionne que la ligne existe ou non, et reste correct si rejoué depuis la file hors ligne.
+    _ecrire_api("DELETE", f"{CONFIG['API_URL']}/Mois/{urllib.parse.quote(mois)}?sheet=cumul_ca_corrections", None)
+    _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet=cumul_ca_corrections", {"data": [ligne]})
+    st.cache_data.clear()
+
+def supprimer_correction_cumul(mois: str):
+    supprimer_ligne("cumul_ca_corrections", "Mois", mois)
+    st.cache_data.clear()
+
+def ca_prorata_mois(df_s: pd.DataFrame, m_num: int, year: int) -> float:
+    """CA du mois au prorata des nuitées (même règle que le bilan mensuel)."""
+    total = 0.0
+    if df_s.empty:
+        return total
+    code = f"{m_num:02d}-{year}"
+    for _, row in df_s.iterrows():
+        try:
+            d_ent = datetime.strptime(str(row["Date_Entree"]), "%Y-%m-%d").date()
+            d_sor = datetime.strptime(str(row["Date_Sortie"]), "%Y-%m-%d").date()
+            nuits = 0
+            curr = d_ent + timedelta(days=1)
+            if curr > d_sor: curr = d_sor
+            while curr <= d_sor:
+                if curr.month == m_num and curr.year == year:
+                    nuits += 1
+                curr += timedelta(days=1)
+            if nuits > 0:
+                total += float(row.get("Montant_Total", 0) or 0) / max(1, (d_sor - d_ent).days) * nuits
+        except Exception:
+            if str(row.get("Mois")) == code:
+                total += float(row.get("Montant_Total", 0) or 0)
+    return total
+
+def calculer_historique_cumul(df_s: pd.DataFrame, mois_list: list) -> pd.DataFrame:
+    """Cumul progressif du CA mois après mois. Une correction remplace le cumul du mois
+    et sert de nouvelle base pour les mois suivants."""
+    mois_valides = []
+    for m in mois_list:
+        try:
+            mois_valides.append((datetime.strptime(m, "%m-%Y"), m))
+        except Exception:
+            continue
+    mois_valides.sort()
+    corrections = charger_corrections_cumul()
+    cumul, lignes = 0.0, []
+    for dt, m in mois_valides:
+        ca_m = ca_prorata_mois(df_s, dt.month, dt.year)
+        calcule = cumul + ca_m
+        corr = corrections.get(m)
+        cumul = corr["cumul"] if corr else calcule
+        lignes.append({
+            "Mois": m, "CA du mois": ca_m, "Cumul calculé": calcule,
+            "Cumul retenu": cumul, "Corrigé": "✏️ Oui" if corr else "",
+            "Note": corr["note"] if corr else ""
+        })
+    return pd.DataFrame(lignes)
 
 
 # --- FONCTIONS MESSAGERIE (CHAT) ---
@@ -478,7 +653,7 @@ def obtenir_etats() -> tuple[dict, dict]:
 
 
 # --- GÉNÉRATEUR PDF ROBUSTE (Latin-1) ---
-def imprimer_bilan(mois_code: str, ca: float, ca_paye: float, ca_attente: float, comm: float, dep: float, net: float, df_dep: pd.DataFrame, df_s_mois: pd.DataFrame) -> bytes:
+def imprimer_bilan(mois_code: str, ca: float, ca_paye: float, ca_attente: float, comm: float, dep: float, net: float, df_dep: pd.DataFrame, df_s_mois: pd.DataFrame, cumul_ca: float = None, cumul_corrige: bool = False) -> bytes:
     m_num, annee = mois_code.split("-")
     nom_mois = MOIS_FR.get(m_num, "INCONNU")
     titre_bilan = f"BILAN MENSUEL - {nom_mois} {annee}"
@@ -542,6 +717,13 @@ def imprimer_bilan(mois_code: str, ca: float, ca_paye: float, ca_attente: float,
     pdf.cell(w2, 10, clean_txt(f"{int(net):,} F CFA".replace(',', ' ')), border=1, align="R", ln=True)
     
     pdf.set_text_color(0, 0, 0)
+    if cumul_ca is not None:
+        pdf.set_font("Arial", "B", 11)
+        pdf.set_text_color(41, 128, 185)
+        lib_cumul = "CUMUL CA À FIN DE MOIS" + (" (corrigé)" if cumul_corrige else "")
+        pdf.cell(w1, 10, clean_txt(lib_cumul), border=1, align="L", fill=True)
+        pdf.cell(w2, 10, clean_txt(f"{int(cumul_ca):,} F CFA".replace(',', ' ')), border=1, align="R", ln=True)
+        pdf.set_text_color(0, 0, 0)
     pdf.ln(10)
     
     # Détail des revenus
@@ -709,12 +891,12 @@ def generer_fiche_police_pdf(info: dict) -> bytes:
 
     # En-tête officiel
     pdf.set_font("Arial", "B", 10)
-    pdf.cell(100, 5, clean_txt("BURKINA FASO"), ln=False)
+    pdf.cell(100, 5, clean_txt("RÉPUBLIQUE DU BURKINA FASO"), ln=False)
     pdf.cell(90, 5, clean_txt("RÉSIDENCE PARADISO"), align="R", ln=True)
     pdf.set_font("Arial", "I", 9)
-    pdf.cell(100, 5, clean_txt("La Patrie ou la Mort nous Vaincrons"), ln=False)
+    pdf.cell(100, 5, clean_txt("Unité - Progrès - Justice"), ln=False)
     pdf.cell(90, 5, clean_txt("Ouagadougou, Burkina Faso"), align="R", ln=True)
-    pdf.cell(100, 5, clean_txt("SÉCURITÉ INTÉRIEURE"), ln=False)
+    pdf.cell(100, 5, clean_txt("MINISTÈRE DE LA SÉCURITÉ INTÉRIEURE"), ln=False)
     pdf.cell(90, 5, clean_txt("Tél : +226 64 35 35 50"), align="R", ln=True)
     pdf.cell(100, 5, clean_txt("DIRECTION DE LA POLICE NATIONALE"), ln=True)
     
@@ -730,7 +912,7 @@ def generer_fiche_police_pdf(info: dict) -> bytes:
     pdf.cell(0, 10, clean_txt("FICHE INDIVIDUELLE DE POLICE - DÉCLARATION D'HÉBERGEMENT"), ln=True, align="C")
     pdf.set_font("Arial", "I", 9)
     pdf.set_text_color(100, 100, 100)
-    pdf.cell(0, 5, clean_txt("(L'immatriculation des clients de passage dans les établissements hôteliers)"), ln=True, align="C")
+    pdf.cell(0, 5, clean_txt("(Article de loi sur l'immatriculation des clients de passage dans les établissements hôteliers)"), ln=True, align="C")
     pdf.ln(8)
     
     # Tableau des informations client
@@ -787,7 +969,7 @@ def generer_registre_police_pdf(df_sejours: pd.DataFrame, periode_label: str) ->
 
     # En-tête Officiel Police Registre
     pdf.set_font("Arial", "B", 11)
-    pdf.cell(0, 6, clean_txt("BURKINA FASO - SÉCURITÉ INTÉRIEURE"), ln=True, align="C")
+    pdf.cell(0, 6, clean_txt("RÉPUBLIQUE DU BURKINA FASO - MINISTÈRE DE LA SÉCURITÉ INTÉRIEURE"), ln=True, align="C")
     pdf.set_font("Arial", "B", 14)
     pdf.cell(0, 8, clean_txt(f"REGISTRE OFFICIEL DE POLICE DES CLIENTS DE PASSAGE ({periode_label.upper()})"), ln=True, align="C")
     pdf.set_font("Arial", "I", 10)
@@ -821,7 +1003,7 @@ def generer_registre_police_pdf(df_sejours: pd.DataFrame, periode_label: str) ->
         
     pdf.ln(8)
     pdf.set_font("Arial", "I", 8)
-    pdf.cell(0, 5, clean_txt(f"Registre certifié conforme et transmitted aux autorités de police le {datetime.now(CONFIG['TZ_BF']).strftime('%d/%m/%Y à %H:%M')}."), align="R")
+    pdf.cell(0, 5, clean_txt(f"Registre certifié conforme et transmis aux autorités de police le {datetime.now(CONFIG['TZ_BF']).strftime('%d/%m/%Y à %H:%M')}."), align="R")
     
     return pdf.output(dest="S").encode('latin-1', 'replace')
 
@@ -982,6 +1164,17 @@ else:
     st.sidebar.image("https://img.icons8.com/color/96/city-buildings.png", width=64)
     st.sidebar.markdown(f"**Rôle Actif:** `{st.session_state.role.upper()}`")
     st.sidebar.info(f"📍 Ouagadougou : {datetime.now(CONFIG['TZ_BF']).strftime('%H:%M')}")
+    _nb_att = nb_en_attente()
+    if _nb_att > 0:
+        st.sidebar.warning(f"📴 {_nb_att} modification(s) en attente de synchronisation SheetDB.")
+        if st.sidebar.button("🔄 Synchroniser maintenant"):
+            reste = rejouer_file_attente()
+            st.cache_data.clear()
+            if reste == 0:
+                st.toast("Synchronisation terminée.", icon="✅")
+            else:
+                st.toast(f"Toujours hors ligne ({reste} en attente).", icon="⚠️")
+            st.rerun()
     
     def sync_menu():
         st.session_state.page_active = st.session_state._menu_radio
@@ -1615,6 +1808,7 @@ else:
                         st.markdown("##### 📸 Photo / Scan de la Pièce d'Identité :")
                         st.image(scan_path_val, caption=f"Pièce d'identité ({selected_row.get('Piece_Type', 'Document')})", width=380)
 
+
                     
                     with st.expander("✏️ Modifier les informations de ce séjour", expanded=False):
                         with st.form(f"edit_form_{selected_id}"):
@@ -1873,6 +2067,55 @@ else:
                     f_col3.metric("DEPENSES", f"{dep:,.0f} F", delta_color="inverse")
                     f_col4.metric("BENEFICE NET", f"{net:,.0f} F", delta="Calculé")
 
+                    # --- CUMUL DU CHIFFRE D'AFFAIRES ---
+                    df_cumul = calculer_historique_cumul(df_s, mois_list)
+                    ligne_cumul = df_cumul[df_cumul["Mois"] == sel_m] if not df_cumul.empty else pd.DataFrame()
+                    cumul_ca, cumul_calcule, cumul_corrige = None, None, False
+                    if not ligne_cumul.empty:
+                        lc = ligne_cumul.iloc[0]
+                        cumul_ca = float(lc["Cumul retenu"])
+                        cumul_calcule = float(lc["Cumul calculé"])
+                        cumul_corrige = bool(lc["Corrigé"])
+
+                    st.markdown("---")
+                    st.subheader("📊 Cumul du Chiffre d'Affaires")
+                    if cumul_ca is None:
+                        st.info("Cumul indisponible pour cette période.")
+                    else:
+                        cc1, cc2 = st.columns([1, 1.4])
+                        with cc1:
+                            st.metric(
+                                f"CUMUL CA À FIN {sel_m}" + (" (corrigé ✏️)" if cumul_corrige else ""),
+                                f"{cumul_ca:,.0f} F",
+                                delta=(f"{cumul_ca - cumul_calcule:+,.0f} F vs calculé" if cumul_corrige else None)
+                            )
+                            if cumul_corrige:
+                                st.caption(f"Valeur calculée automatiquement : {cumul_calcule:,.0f} F")
+                        with cc2:
+                            with st.form(f"form_cumul_{sel_m}"):
+                                st.markdown(f"**✏️ Corriger le cumul de {sel_m}**")
+                                st.caption("La valeur saisie devient le cumul de ce mois et sert de base aux mois suivants.")
+                                v_corr = st.number_input("Cumul corrigé (F CFA)", min_value=0, step=1000, value=int(round(cumul_ca)))
+                                corrs = charger_corrections_cumul()
+                                n_corr = st.text_input("Motif de la correction", value=corrs.get(sel_m, {}).get("note", ""))
+                                b1, b2 = st.columns(2)
+                                save_corr = b1.form_submit_button("💾 Enregistrer", use_container_width=True)
+                                reset_corr = b2.form_submit_button("↩️ Revenir au calcul auto", use_container_width=True, disabled=not cumul_corrige)
+                            if save_corr:
+                                enregistrer_correction_cumul(sel_m, v_corr, n_corr)
+                                st.toast("Cumul corrigé.", icon="✅")
+                                st.rerun()
+                            if reset_corr:
+                                supprimer_correction_cumul(sel_m)
+                                st.toast("Correction supprimée.", icon="↩️")
+                                st.rerun()
+
+                        with st.expander("📜 Historique du cumul mois par mois"):
+                            df_aff = df_cumul.copy()
+                            for col in ["CA du mois", "Cumul calculé", "Cumul retenu"]:
+                                df_aff[col] = df_aff[col].map(lambda v: f"{v:,.0f} F".replace(",", " "))
+                            st.dataframe(df_aff, use_container_width=True, hide_index=True)
+
                     st.markdown("---")
                     col_t1, col_t2 = st.columns(2)
                     with col_t1:
@@ -1898,6 +2141,7 @@ else:
                     else:
                         chart_col1, chart_col2 = st.columns(2)
 
+                    
                         # 1. Évolution du CA mois par mois
                         with chart_col1:
                             st.markdown("##### 📈 Évolution du CA mois par mois")
@@ -1921,7 +2165,7 @@ else:
                                         df_ca_chart = df_ca_chart.sort_values(by="Date_Order")
                                     except Exception:
                                         pass
-                                    
+                                
                                     df_ca_grouped = df_ca_chart.groupby(["Mois", "Statut"], as_index=False)["Montant"].sum()
                                     fig_ca = px.bar(
                                         df_ca_grouped,
@@ -1991,7 +2235,7 @@ else:
 
                         
                     st.markdown("---")
-                    pdf_bytes = imprimer_bilan(sel_m, ca, ca_paye, ca_attente, comm, dep, net, d_m, df_s_mois)
+                    pdf_bytes = imprimer_bilan(sel_m, ca, ca_paye, ca_attente, comm, dep, net, d_m, df_s_mois, cumul_ca, cumul_corrige)
                     st.download_button(
                         label=f"📥 ÉDITER LE BILAN PDF GLOBAL - {sel_m}",
                         data=pdf_bytes,
@@ -2016,9 +2260,13 @@ else:
                 st.info("La discussion est vide. Envoyez le premier message !")
             
             for msg in messages:
-                is_admin = (msg["sender"] == "admin")
-                avatar_icon = "👨‍💼" if is_admin else "👤"
-                sender_label = "Direction (Admin)" if is_admin else "Employé(e)"
+                sender_raw = str(msg.get("sender", "")).lower()
+                if sender_raw == "admin":
+                    avatar_icon, sender_label = "👨‍💼", "Direction (Admin)"
+                elif sender_raw == "system":
+                    avatar_icon, sender_label = "🤖", "Système"
+                else:
+                    avatar_icon, sender_label = "👤", "Employé(e)"
                 
                 with st.chat_message(sender_label, avatar=avatar_icon):
                     col_msg, col_del = st.columns([0.9, 0.1])
