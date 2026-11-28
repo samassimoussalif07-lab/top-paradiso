@@ -478,11 +478,11 @@ def supprimer_correction_cumul(mois: str):
     supprimer_ligne("cumul_ca_corrections", "Mois", mois)
     st.cache_data.clear()
 
-def ca_prorata_mois(df_s: pd.DataFrame, m_num: int, year: int) -> float:
-    """CA du mois au prorata des nuitées (même règle que le bilan mensuel)."""
-    total = 0.0
+def ca_prorata_mois(df_s: pd.DataFrame, m_num: int, year: int) -> tuple:
+    """(CA, Commissions) du mois au prorata des nuitées (même règle que le bilan mensuel)."""
+    total, comm = 0.0, 0.0
     if df_s.empty:
-        return total
+        return total, comm
     code = f"{m_num:02d}-{year}"
     for _, row in df_s.iterrows():
         try:
@@ -496,15 +496,23 @@ def ca_prorata_mois(df_s: pd.DataFrame, m_num: int, year: int) -> float:
                     nuits += 1
                 curr += timedelta(days=1)
             if nuits > 0:
-                total += float(row.get("Montant_Total", 0) or 0) / max(1, (d_sor - d_ent).days) * nuits
+                nb = max(1, (d_sor - d_ent).days)
+                total += float(row.get("Montant_Total", 0) or 0) / nb * nuits
+                comm += float(row.get("Commission", 0) or 0) / nb * nuits
         except Exception:
             if str(row.get("Mois")) == code:
                 total += float(row.get("Montant_Total", 0) or 0)
-    return total
+                comm += float(row.get("Commission", 0) or 0)
+    return total, comm
 
-def calculer_historique_cumul(df_s: pd.DataFrame, mois_list: list) -> pd.DataFrame:
-    """Cumul progressif du CA mois après mois. Une correction remplace le cumul du mois
-    et sert de nouvelle base pour les mois suivants."""
+def depenses_mois(df_d: pd.DataFrame, mois: str) -> float:
+    if df_d is None or df_d.empty or "Mois" not in df_d.columns:
+        return 0.0
+    return float(pd.to_numeric(df_d.loc[df_d["Mois"] == mois, "Montant"], errors="coerce").fillna(0).sum())
+
+def calculer_historique_cumul(df_s: pd.DataFrame, df_d: pd.DataFrame, mois_list: list) -> pd.DataFrame:
+    """Cumul progressif du BÉNÉFICE NET (CA - commissions - dépenses) mois après mois.
+    Une correction remplace le cumul du mois et sert de nouvelle base pour les mois suivants."""
     mois_valides = []
     for m in mois_list:
         try:
@@ -515,12 +523,15 @@ def calculer_historique_cumul(df_s: pd.DataFrame, mois_list: list) -> pd.DataFra
     corrections = charger_corrections_cumul()
     cumul, lignes = 0.0, []
     for dt, m in mois_valides:
-        ca_m = ca_prorata_mois(df_s, dt.month, dt.year)
-        calcule = cumul + ca_m
+        ca_m, comm_m = ca_prorata_mois(df_s, dt.month, dt.year)
+        dep_m = depenses_mois(df_d, m)
+        net_m = ca_m - comm_m - dep_m
+        calcule = cumul + net_m
         corr = corrections.get(m)
         cumul = corr["cumul"] if corr else calcule
         lignes.append({
-            "Mois": m, "CA du mois": ca_m, "Cumul calculé": calcule,
+            "Mois": m, "CA du mois": ca_m, "Commissions": comm_m, "Dépenses": dep_m,
+            "Net du mois": net_m, "Cumul calculé": calcule,
             "Cumul retenu": cumul, "Corrigé": "✏️ Oui" if corr else "",
             "Note": corr["note"] if corr else ""
         })
@@ -561,8 +572,7 @@ def delete_chat_message(msg_id):
                 except: pass
         with open(CHAT_DB_PATH, "w", encoding="utf-8") as f:
             json.dump(msgs, f, ensure_ascii=False, indent=2)
-
-
+            
 # --- FONCTIONS NOTIFICATIONS D'OCCUPATION EN TEMPS RÉEL ---
 NOTIFICATION_OCCUPATION_FILE = "notifications_occupation.json"
 
@@ -720,7 +730,7 @@ def imprimer_bilan(mois_code: str, ca: float, ca_paye: float, ca_attente: float,
     if cumul_ca is not None:
         pdf.set_font("Arial", "B", 11)
         pdf.set_text_color(41, 128, 185)
-        lib_cumul = "CUMUL CA À FIN DE MOIS" + (" (corrigé)" if cumul_corrige else "")
+        lib_cumul = "CUMUL BÉNÉFICE NET À FIN DE MOIS" + (" (corrigé)" if cumul_corrige else "")
         pdf.cell(w1, 10, clean_txt(lib_cumul), border=1, align="L", fill=True)
         pdf.cell(w2, 10, clean_txt(f"{int(cumul_ca):,} F CFA".replace(',', ' ')), border=1, align="R", ln=True)
         pdf.set_text_color(0, 0, 0)
@@ -1199,8 +1209,7 @@ else:
         import time as time_mod
         time_mod.sleep(0.5)
         st.rerun()
-
-    # --- 1. DASHBOARD OVERHAUL ---
+            # --- 1. DASHBOARD OVERHAUL ---
     if st.session_state.page_active == "🏠 Tableau de bord":
         st.header("Cockpit de Gestion - Résidence PARADISO")
         st.markdown("Pilotez toutes les opérations en temps réel directement depuis cette page d'accueil.")
@@ -1690,9 +1699,7 @@ else:
                             st.session_state.appart_cible = None 
                             st.cache_data.clear()
                             st.rerun()
-
-
-    # --- 3. HISTORIQUE ET EDITION CLIENTS ---
+                                # --- 3. HISTORIQUE ET EDITION CLIENTS ---
     elif st.session_state.page_active == "🗂️ Historique des Séjours":
         st.header("🗂️ Historique des Séjours & Édition")
         st.markdown("Recherchez un client, modifiez ses informations ou générez son reçu (même après son départ).")
@@ -2067,8 +2074,8 @@ else:
                     f_col3.metric("DEPENSES", f"{dep:,.0f} F", delta_color="inverse")
                     f_col4.metric("BENEFICE NET", f"{net:,.0f} F", delta="Calculé")
 
-                    # --- CUMUL DU CHIFFRE D'AFFAIRES ---
-                    df_cumul = calculer_historique_cumul(df_s, mois_list)
+                    # --- CUMUL DU BÉNÉFICE NET (après commissions et dépenses) ---
+                    df_cumul = calculer_historique_cumul(df_s, df_d, mois_list)
                     ligne_cumul = df_cumul[df_cumul["Mois"] == sel_m] if not df_cumul.empty else pd.DataFrame()
                     cumul_ca, cumul_calcule, cumul_corrige = None, None, False
                     if not ligne_cumul.empty:
@@ -2078,14 +2085,15 @@ else:
                         cumul_corrige = bool(lc["Corrigé"])
 
                     st.markdown("---")
-                    st.subheader("📊 Cumul du Chiffre d'Affaires")
+                    st.subheader("📊 Cumul du Bénéfice Net (après dépenses)")
+                    st.caption("Chaque mois : CA − commissions − dépenses = net du mois, ajouté au cumul des mois précédents.")
                     if cumul_ca is None:
                         st.info("Cumul indisponible pour cette période.")
                     else:
                         cc1, cc2 = st.columns([1, 1.4])
                         with cc1:
                             st.metric(
-                                f"CUMUL CA À FIN {sel_m}" + (" (corrigé ✏️)" if cumul_corrige else ""),
+                                f"CUMUL NET À FIN {sel_m}" + (" (corrigé ✏️)" if cumul_corrige else ""),
                                 f"{cumul_ca:,.0f} F",
                                 delta=(f"{cumul_ca - cumul_calcule:+,.0f} F vs calculé" if cumul_corrige else None)
                             )
@@ -2095,7 +2103,7 @@ else:
                             with st.form(f"form_cumul_{sel_m}"):
                                 st.markdown(f"**✏️ Corriger le cumul de {sel_m}**")
                                 st.caption("La valeur saisie devient le cumul de ce mois et sert de base aux mois suivants.")
-                                v_corr = st.number_input("Cumul corrigé (F CFA)", min_value=0, step=1000, value=int(round(cumul_ca)))
+                                v_corr = st.number_input("Cumul net corrigé (F CFA)", step=1000, value=int(round(cumul_ca)))
                                 corrs = charger_corrections_cumul()
                                 n_corr = st.text_input("Motif de la correction", value=corrs.get(sel_m, {}).get("note", ""))
                                 b1, b2 = st.columns(2)
@@ -2112,7 +2120,7 @@ else:
 
                         with st.expander("📜 Historique du cumul mois par mois"):
                             df_aff = df_cumul.copy()
-                            for col in ["CA du mois", "Cumul calculé", "Cumul retenu"]:
+                            for col in ["CA du mois", "Commissions", "Dépenses", "Net du mois", "Cumul calculé", "Cumul retenu"]:
                                 df_aff[col] = df_aff[col].map(lambda v: f"{v:,.0f} F".replace(",", " "))
                             st.dataframe(df_aff, use_container_width=True, hide_index=True)
 
