@@ -385,6 +385,37 @@ def supprimer_ligne(onglet: str, colonne: str, valeur: str) -> bool:
     return True
 
 
+def colonnes_table(onglet: str) -> list:
+    if onglet not in TABLES_AUTORISEES:
+        return []
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return [r[1] for r in conn.execute(f"PRAGMA table_info({onglet})").fetchall()]
+    finally:
+        conn.close()
+
+
+def patch_ligne(onglet: str, colonne_id: str, valeur_id: str, patch_data: dict) -> bool:
+    """Modifie une ligne existante (sans la supprimer) en local puis dans SheetDB."""
+    cols_ok = colonnes_table(onglet)
+    cols = [k for k in patch_data if k in cols_ok and k != colonne_id]
+    if not cols or colonne_id not in cols_ok:
+        return False
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(f"UPDATE {onglet} SET {', '.join(f'{k} = ?' for k in cols)} WHERE {colonne_id} = ?",
+                     [patch_data[k] for k in cols] + [valeur_id])
+        conn.commit()
+    except Exception:
+        st.error("❌ Échec de la mise à jour locale.")
+        return False
+    finally:
+        conn.close()
+    _ecrire_api("PATCH", f"{CONFIG['API_URL']}/{colonne_id}/{urllib.parse.quote(str(valeur_id))}?sheet={onglet}",
+                {"data": {k: patch_data[k] for k in cols}})
+    return True
+
+
 def actualiser_maintenance(appartement: str, statut: str, raison: str) -> bool:
     sync_sqlite_from_df(pd.DataFrame([{"Appartement": appartement, "Statut": statut, "Raison": raison}]), "maintenance")
     url = f"{CONFIG['API_URL']}/Appartement/{urllib.parse.quote(appartement)}?sheet=maintenance"
@@ -1632,15 +1663,84 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
             st.dataframe(df, use_container_width=True, hide_index=True)
             st.download_button("📥 Exporter cette table (CSV)", data=df.to_csv(index=False, encoding="utf-8-sig"),
                                file_name=f"{onglet}_{now_bf:%Y%m%d}.csv", mime="text/csv")
-            st.subheader("Suppression d'une ligne")
             id_col = {"maintenance": "Appartement", "cumul_ca_corrections": "Mois"}.get(onglet, "id")
             if id_col not in df.columns:
                 st.warning(f"Colonne « {id_col} » introuvable dans cette table.")
             else:
-                sel = st.selectbox(f"Ligne à supprimer ({id_col})", df[id_col].astype(str).tolist())
-                c_warn, _ = st.columns([1, 2])
-                with c_warn:
-                    ok = st.checkbox("Je confirme la suppression définitive")
+                # Libellé lisible pour choisir la ligne
+                def libelle_ligne(v):
+                    r = df[df[id_col].astype(str) == v].iloc[0]
+                    if onglet == "sejours":
+                        return f"{v} – {r.get('Client_Nom', '')} – {r.get('Appartement', '')} – {r.get('Date_Entree', '')}"
+                    if onglet == "depenses":
+                        return f"{v} – {r.get('Date', '')} – {r.get('Motif', '')} – {fmt_f(num(r.get('Montant')), ' F')}"
+                    return v
+
+                ids = df[id_col].astype(str).tolist()
+                sel = st.selectbox("Choisir la ligne", ids, format_func=libelle_ligne, key=f"sel_admin_{onglet}")
+                ligne_sel = df[df[id_col].astype(str) == sel].iloc[0]
+
+                tab_mod, tab_sup = st.tabs(["✏️ Modifier la ligne", "🗑️ Supprimer la ligne"])
+
+                with tab_mod:
+                    st.caption(f"Modifiez les champs voulus puis enregistrez. La ligne n'est pas supprimée. "
+                               f"L'identifiant ({id_col}) ne peut pas être changé.")
+                    CHAMPS_NUM = {"Montant", "Montant_Total", "Commission", "Cumul"}
+                    CHAMPS_DATE = {"Date", "Date_Entree", "Date_Sortie", "Date_Naissance"}
+                    CHOIX = {
+                        "Statut": ["En cours", "Terminé"] if onglet == "sejours" else ["Inaccessible", "Disponible (Fin de maintenance)"],
+                        "Paiement": ["Non Payé", "Payé"], "Mode_Paiement": MODES_PAIEMENT, "Piece_Type": PIECES,
+                        "Appartement": CONFIG["APPARTEMENTS"] + (["Général"] if onglet == "depenses" else []),
+                    }
+                    with st.form(f"admin_edit_{onglet}_{sel}"):
+                        nouvelles = {}
+                        champs = [c for c in df.columns if c != id_col]
+                        grille = st.columns(3)
+                        for i, col in enumerate(champs):
+                            actuel = ligne_sel.get(col, "")
+                            actuel = "" if actuel is None or (isinstance(actuel, float) and pd.isna(actuel)) else actuel
+                            with grille[i % 3]:
+                                if col in CHAMPS_NUM:
+                                    nouvelles[col] = st.number_input(col, value=float(num(actuel)), step=500.0, format="%.0f")
+                                elif col in CHAMPS_DATE and parse_date(actuel):
+                                    nouvelles[col] = str(st.date_input(col, value=parse_date(actuel), min_value=date(1920, 1, 1)))
+                                elif col in CHOIX and not (onglet == "maintenance" and col == "Appartement"):
+                                    options = list(CHOIX[col])
+                                    if str(actuel) and str(actuel) not in options:
+                                        options.insert(0, str(actuel))
+                                    nouvelles[col] = st.selectbox(col, options, index=options.index(str(actuel)) if str(actuel) in options else 0)
+                                elif col in ("Raison", "Motif", "Note"):
+                                    nouvelles[col] = st.text_area(col, value=str(actuel), height=80)
+                                else:
+                                    nouvelles[col] = st.text_input(col, value=str(actuel))
+                        maj_mois = False
+                        if onglet in ("sejours", "depenses"):
+                            maj_mois = st.checkbox("Recalculer automatiquement le mois (Mois) à partir de la date", value=True)
+                        enregistrer = st.form_submit_button("💾 ENREGISTRER LES MODIFICATIONS", type="primary", use_container_width=True)
+
+                    if enregistrer:
+                        if maj_mois:
+                            d_ref = parse_date(nouvelles.get("Date_Entree" if onglet == "sejours" else "Date"))
+                            if d_ref:
+                                nouvelles["Mois"] = d_ref.strftime("%m-%Y")
+                        if onglet == "sejours":
+                            d_e, d_s = parse_date(nouvelles.get("Date_Entree")), parse_date(nouvelles.get("Date_Sortie"))
+                            if d_e and d_s and d_s <= d_e:
+                                st.error("⛔ La date de sortie doit être après la date d'entrée.")
+                                st.stop()
+                        # On n'envoie que les champs réellement modifiés
+                        changes = {k: v for k, v in nouvelles.items()
+                                   if str(v) != str(ligne_sel.get(k, "")) and not (k in CHAMPS_NUM and num(v) == num(ligne_sel.get(k)))}
+                        changes = {k: (int(v) if k in CHAMPS_NUM and float(v).is_integer() else v) for k, v in changes.items()}
+                        if not changes:
+                            st.info("Aucune modification détectée.")
+                        elif patch_ligne(onglet, id_col, sel, changes):
+                            st.success(f"✅ Ligne modifiée : {', '.join(changes)}")
+                            pause_et_relancer(1.2)
+
+                with tab_sup:
+                    st.warning(f"Suppression définitive de : **{libelle_ligne(sel)}**")
+                    ok = st.checkbox("Je confirme la suppression définitive", key=f"conf_sup_{onglet}_{sel}")
                     if st.button("SUPPRIMER 🗑️", type="primary", disabled=not ok):
                         if supprimer_ligne(onglet, id_col, sel):
                             st.toast("Ligne supprimée.", icon="✅")
