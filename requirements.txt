@@ -5,3 +5,4 @@ fpdf
 pytz
 extra-streamlit-components
 plotly
+streamlit>=1.40
