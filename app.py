@@ -165,9 +165,13 @@ def esc(texte) -> str:
     return html.escape(str(texte))
 
 
-def pause_et_relancer(secondes: float = 1.0):
+def pause_et_relancer(secondes: float = 0, message: str = None):
+    """Rafraîchit l'écran tout de suite. Le message de confirmation est mémorisé puis affiché après
+    le rafraîchissement (st.toast). Avant : st.success + pause d'une seconde + rafraîchissement, ce qui
+    faisait disparaître des éléments en pleine mise à jour de la page -> erreur « removeChild »."""
+    if message:
+        st.session_state["_flash"] = message
     st.cache_data.clear()
-    time_mod.sleep(secondes)
     st.rerun()
 
 
@@ -1403,8 +1407,7 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
         notifier_nouvelle_occupation(app, nom.strip(), enom, f"{dent:%d/%m/%Y}", f"{dsor:%d/%m/%Y}")
         st.session_state.appart_cible = None
         st.session_state[f"gen_form_{cle}"] = gen + 1  # nouveau formulaire vide
-        st.success(f"✅ Séjour enregistré : {nom.strip()} – {app} – {fmt_f(total)}")
-        pause_et_relancer(1.2)
+        pause_et_relancer(message=f"✅ Séjour enregistré : {nom.strip()} – {app} – {fmt_f(total)}")
 
 
 def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None, avec_statut: bool = True) -> bool:
@@ -1527,6 +1530,26 @@ st.markdown("""
     div[data-testid="stMetric"] { background: rgba(127,140,141,0.08); border-radius: 12px; padding: 10px 14px; }
 </style>
 """, unsafe_allow_html=True)
+
+# La page est déjà en français : on interdit la traduction automatique du navigateur (Chrome / Google Traduction).
+# Cette traduction modifie la page dans le dos de Streamlit et provoque l'erreur
+# « NotFoundError : Failed to execute 'removeChild' on 'Node' » lors des mises à jour (check-out, paiement…).
+st.components.v1.html("""
+<script>
+try {
+    var doc = window.parent.document;
+    doc.documentElement.setAttribute("lang", "fr");
+    doc.documentElement.setAttribute("translate", "no");
+    doc.documentElement.classList.add("notranslate");
+    if (!doc.querySelector('meta[name="google"]')) {
+        var m = doc.createElement("meta"); m.name = "google"; m.content = "notranslate"; doc.head.appendChild(m);
+    }
+} catch (e) {}
+</script>
+""", height=0)
+
+if st.session_state.get("_flash"):
+    st.toast(st.session_state.pop("_flash"), icon="✅")
 
 
 # =====================================================================
@@ -1906,14 +1929,12 @@ if st.session_state.page_active == "🏠 Tableau de bord":
             if st.button("🟢 Rendre disponible (fin de maintenance)", key=f"m_dispo_{selected_app}",
                          use_container_width=True, type="primary"):
                 actualiser_maintenance(selected_app, "Disponible (Fin de maintenance)", "")
-                st.success(f"{selected_app} est de nouveau disponible.")
-                pause_et_relancer()
+                pause_et_relancer(message=f"{selected_app} est de nouveau disponible.")
         with c_m2:
             new_reason = st.text_input("Modifier le motif :", value=bloques[selected_app], key=f"m_reason_{selected_app}")
             if st.button("Sauvegarder le motif", key=f"m_save_{selected_app}", use_container_width=True):
                 actualiser_maintenance(selected_app, "Inaccessible", new_reason)
-                st.success("Motif mis à jour.")
-                pause_et_relancer()
+                pause_et_relancer(message="Motif mis à jour.")
 
     # --- Appartement occupé ---
     elif selected_app in occupes:
@@ -1953,8 +1974,7 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                                         key=f"mode_enc_{selected_app}")
                 if st.button("Valider le paiement 💸", key=f"pay_{selected_app}", use_container_width=True, type="primary"):
                     patch_sejour(info["id_sej"], {"Paiement": "Payé", "Mode_Paiement": mode_enc}, action="Paiement validé")
-                    st.success("✅ Paiement validé !")
-                    pause_et_relancer()
+                    pause_et_relancer(message="✅ Paiement validé !")
 
             st.download_button("🖨️ Télécharger le reçu PDF", data=generer_recu_pdf(info, selected_app),
                                file_name=f"Recu_{selected_app}.pdf", mime="application/pdf",
@@ -1976,8 +1996,7 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                             if sauver({"id": f"DEP-{uuid.uuid4().hex[:5].upper()}", "Date": str(aujourdhui()),
                                        "Motif": motif_dep.strip(), "Montant": montant_dep, "Appartement": selected_app,
                                        "Mois": now_bf.strftime("%m-%Y")}, "depenses"):
-                                st.success("Dépense enregistrée !")
-                                pause_et_relancer()
+                                pause_et_relancer(message="Dépense enregistrée !")
                         else:
                             st.warning("Veuillez saisir le motif.")
 
@@ -1993,8 +2012,7 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                 if info["_d_ent"]:
                     d_sortie_finale = max(d_sortie_finale, info["_d_ent"])
                 patch_sejour(info["id_sej"], {"Statut": "Terminé", "Date_Sortie": str(d_sortie_finale)}, action="Check-out")
-                st.success(f"Séjour terminé pour {selected_app}.")
-                pause_et_relancer()
+                pause_et_relancer(message=f"Séjour terminé pour {selected_app}.")
 
     # --- Appartement libre ---
     else:
@@ -2007,8 +2025,7 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                 rais_m = st.text_area("Observations / motif du blocage", height=110, placeholder="Ex : panne de climatisation…")
                 if st.form_submit_button("Bloquer pour maintenance 🛠️", use_container_width=True):
                     actualiser_maintenance(selected_app, "Inaccessible", rais_m or "Maintenance technique")
-                    st.success(f"{selected_app} bloqué pour maintenance.")
-                    pause_et_relancer()
+                    pause_et_relancer(message=f"{selected_app} bloqué pour maintenance.")
 
 
 # =====================================================================
@@ -2299,8 +2316,7 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
                             elif not changes:
                                 st.info("Aucune modification détectée.")
                             elif patch_ligne(onglet, id_col, sel, changes):
-                                st.success(f"✅ Ligne modifiée : {', '.join(changes)}")
-                                pause_et_relancer(1.2)
+                                pause_et_relancer(message=f"✅ Ligne modifiée : {', '.join(changes)}")
 
                     with tab_sup:
                         st.warning(f"Suppression définitive de : **{libelle_ligne(sel)}**")
@@ -2377,8 +2393,7 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
                         if not est_moi:
                             modifs.update({"role": m_role, "actif": "Oui" if m_actif else "Non"})
                         patch_ligne("utilisateurs", "login", sel_u, modifs, action="Compte modifié")
-                        st.success("✅ Compte mis à jour.")
-                        pause_et_relancer(0.5)
+                        pause_et_relancer(message="✅ Compte mis à jour.")
 
                     with st.expander("🔑 Réinitialiser le mot de passe"):
                         nouveau_prov = st.text_input("Nouveau mot de passe provisoire",
