@@ -12,7 +12,9 @@ import re
 import html
 import hmac
 import hashlib
+import secrets as secrets_mod
 import sqlite3
+import threading
 import time as time_mod
 
 try:
@@ -30,16 +32,51 @@ import extra_streamlit_components as stx
 st.set_page_config(page_title="Résidence PARADISO - Gestion", page_icon="🏢", layout="wide")
 
 
-def _secret(cle: str, defaut: str) -> str:
-    """Lit une valeur dans st.secrets (Streamlit Cloud > Settings > Secrets), sinon valeur par défaut."""
+def _secret(cle: str, defaut: str = "") -> str:
+    """Lit une valeur dans st.secrets (Streamlit Cloud > Settings > Secrets, ou .streamlit/secrets.toml en local)."""
     try:
-        return str(st.secrets[cle])
+        return str(st.secrets[cle]).strip()
     except Exception:
         return defaut
 
 
+# ---------------------------------------------------------------------
+# SECRETS OBLIGATOIRES : plus aucun mot de passe ni adresse SheetDB écrit dans le code.
+# Sans eux, l'application affiche une page d'installation au lieu de démarrer.
+# ---------------------------------------------------------------------
+_manquants = []
+if not _secret("API_URL").startswith("https://"):
+    _manquants.append("API_URL (adresse de votre API SheetDB)")
+if len(_secret("ADMIN_PASSWORD")) < 8:
+    _manquants.append("ADMIN_PASSWORD (8 caractères minimum)")
+if len(_secret("COOKIE_SECRET")) < 32:
+    _manquants.append("COOKIE_SECRET (32 caractères minimum)")
+
+if _manquants:
+    st.title("🔧 Installation – Résidence PARADISO")
+    st.error("L'application ne peut pas démarrer : il manque des réglages secrets.\n\n"
+             + "\n".join(f"- {m}" for m in _manquants))
+    st.markdown(
+        "**Où les mettre ?**\n"
+        "- **Streamlit Cloud** : page de l'application › ⋮ › *Settings* › *Secrets*, collez le modèle ci-dessous puis *Save*.\n"
+        "- **En local** : créez le fichier `.streamlit/secrets.toml` à côté du programme "
+        "(et ne l'envoyez jamais sur GitHub : ajoutez-le à `.gitignore`).\n\n"
+        "Modèle à compléter (la clé de cookie ci-dessous vient d'être générée au hasard pour vous) :")
+    st.code(
+        'API_URL = "https://sheetdb.io/api/v1/VOTRE_IDENTIFIANT"\n'
+        'SHEETDB_TOKEN = ""            # recommandé : SheetDB > votre API > Security > Bearer token\n'
+        'ADMIN_PASSWORD = "un-mot-de-passe-long-et-unique"\n'
+        'ADMIN_NOM = "Direction"\n'
+        f'COOKIE_SECRET = "{secrets_mod.token_hex(32)}"\n', language="toml")
+    st.info("Après avoir changé un mot de passe qui était écrit dans l'ancien code, pensez aussi à "
+            "régénérer l'adresse SheetDB si le code a été partagé : l'ancienne adresse donnait accès à toutes les données.")
+    st.stop()
+
+
 CONFIG = {
-    "API_URL": _secret("API_URL", "https://sheetdb.io/api/v1/2a307403dpyom"),
+    "API_URL": _secret("API_URL"),
+    "API_TOKEN": _secret("SHEETDB_TOKEN"),
+    # Valeurs par défaut : modifiables ensuite dans ⚙️ ADMINISTRATION > Tarifs
     "PRIX_NUITEE": 15000,
     "TAUX_COMMISSION": 0.10,
     "APPARTEMENTS": ["Appart A1", "Appart A2", "Appart A3", "Appart A4"],
@@ -47,12 +84,12 @@ CONFIG = {
     "TEL_RESIDENCE": "+226 64 35 35 50",
 }
 
-# Identifiants : à placer de préférence dans les Secrets Streamlit (ADMIN_PASSWORD, EMPLOYE_PASSWORD, COOKIE_SECRET)
-COMPTES = {
-    "admin": {"mdp": _secret("ADMIN_PASSWORD", "patron2024"), "role": "admin"},
-    "employe": {"mdp": _secret("EMPLOYE_PASSWORD", "bienvenue"), "role": "employe"},
-}
-COOKIE_SECRET = _secret("COOKIE_SECRET", "paradiso-changez-cette-cle-secrete")
+# Compte de secours de la Direction (identifiant « admin ») : son mot de passe est dans les Secrets.
+# Les autres comptes (un par employé) sont créés dans ⚙️ ADMINISTRATION > Utilisateurs.
+SUPER_ADMIN = {"login": "admin", "nom": _secret("ADMIN_NOM", "Direction"), "role": "admin",
+               "mdp": _secret("ADMIN_PASSWORD"), "actif": True, "a_changer": False, "super": True}
+COOKIE_SECRET = _secret("COOKIE_SECRET")
+COOKIE_JOURS = 30
 
 MODES_PAIEMENT = ["Espèces", "Orange Money", "Moov Money", "Wave"]
 PIECES = ["CNI", "Passeport", "Permis", "Carte Séjour"]
@@ -135,15 +172,39 @@ def pause_et_relancer(secondes: float = 1.0):
 
 
 def filtrer_recherche(df: pd.DataFrame, requete: str) -> pd.DataFrame:
-    """Recherche texte simple (sans expression régulière : '+226...' ne plante plus)."""
+    """Recherche texte simple (sans expression régulière : '+226...' ne plante plus).
+    Pour le téléphone, on compare aussi les chiffres seuls : '70 00 00 00' trouve '+22670000000'."""
     if df.empty or not requete:
         return df
     q = requete.strip().lower()
+    q_chiffres = re.sub(r"\D", "", q)
     masque = pd.Series(False, index=df.index)
     for col in ("Client_Nom", "Tel_Client", "Appartement", "Piece_Num"):
         if col in df.columns:
             masque |= df[col].astype(str).str.lower().str.contains(q, regex=False, na=False)
+    if len(q_chiffres) >= 4 and "Tel_Client" in df.columns:
+        masque |= df["Tel_Client"].astype(str).str.replace(r"\D", "", regex=True).str.contains(q_chiffres, regex=False, na=False)
     return df[masque]
+
+
+def normaliser_tel(indicatif: str, tel: str) -> str:
+    """'+226' + '70 00 00 00' -> '+22670000000'. Si le numéro saisi a déjà un '+', on le garde tel quel."""
+    tel = re.sub(r"[^\d+]", "", tel or "")
+    if tel.startswith("+") or tel.startswith("00"):
+        return tel
+    return re.sub(r"[^\d+]", "", indicatif or "") + tel
+
+
+@st.cache_resource
+def verrou_sync() -> threading.Lock:
+    """Empêche deux utilisateurs de rejouer la file en même temps (sinon : doublons dans SheetDB)."""
+    return threading.Lock()
+
+
+@st.cache_resource
+def verrou_fichiers() -> threading.Lock:
+    """Protège les fichiers JSON (messagerie, notifications) contre les écritures simultanées."""
+    return threading.Lock()
 
 
 # =====================================================================
@@ -181,21 +242,46 @@ def init_sqlite_db():
             Mois TEXT PRIMARY KEY, Cumul REAL, Note TEXT, Date_Modif TEXT)""")
     c.execute("""CREATE TABLE IF NOT EXISTS sync_queue (
             qid INTEGER PRIMARY KEY AUTOINCREMENT, method TEXT, url TEXT, payload TEXT, created TEXT)""")
+    # Écritures refusées définitivement par SheetDB (erreur 4xx) : mises de côté pour ne pas bloquer la file
+    c.execute("""CREATE TABLE IF NOT EXISTS sync_rejets (
+            qid INTEGER PRIMARY KEY, method TEXT, url TEXT, payload TEXT, created TEXT, code INTEGER, erreur TEXT)""")
+    for nom_table, (cle_prim, cols) in TABLES_GENERIQUES.items():
+        c.execute(f"CREATE TABLE IF NOT EXISTS {nom_table} ("
+                  + ", ".join(f"{col} TEXT" + (" PRIMARY KEY" if col == cle_prim else "") for col in cols) + ")")
     conn.commit()
     conn.close()
 
 
+# Nouvelles feuilles (à créer dans le Google Sheet avec ces en-têtes en ligne 1) : clé primaire, colonnes
+TABLES_GENERIQUES = {
+    "utilisateurs": ("login", ["login", "nom", "role", "mdp_hash", "actif", "a_changer", "cree_le"]),
+    "journal": ("id", ["id", "Date", "Utilisateur", "Action", "Onglet", "Ligne", "Details"]),
+    "parametres": ("cle", ["cle", "valeur"]),
+}
+
 init_sqlite_db()
 
-TABLES_AUTORISEES = {"sejours", "depenses", "maintenance", "cumul_ca_corrections"}
+TABLES_AUTORISEES = {"sejours", "depenses", "maintenance", "cumul_ca_corrections"} | set(TABLES_GENERIQUES)
+CLES_PRIMAIRES = {"sejours": "id", "depenses": "id", "maintenance": "Appartement", "cumul_ca_corrections": "Mois",
+                  **{t: cp for t, (cp, _) in TABLES_GENERIQUES.items()}}
+CHAMPS_MASQUES = {"mdp_hash"}  # jamais recopiés dans le journal
 
 
-def sync_sqlite_from_df(df: pd.DataFrame, onglet: str):
-    """Copie (INSERT OR REPLACE) les lignes reçues dans la base locale."""
+def _texte(v) -> str:
+    return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+
+
+def sync_sqlite_from_df(df: pd.DataFrame, onglet: str, remplacer: bool = False):
+    """Copie (INSERT OR REPLACE) les lignes reçues dans la base locale.
+    remplacer=True : la table locale devient une copie exacte de SheetDB (les lignes supprimées
+    ailleurs disparaissent aussi en local, au lieu de « ressusciter » en mode hors ligne).
+    Lève une exception en cas d'échec : l'appelant décide quoi faire."""
     if df is None or df.empty or onglet not in TABLES_AUTORISEES:
         return
     conn = sqlite3.connect(DB_PATH)
     try:
+        if remplacer:
+            conn.execute(f"DELETE FROM {onglet}")
         for _, row in df.iterrows():
             r = row.to_dict()
             if onglet == "sejours":
@@ -226,15 +312,22 @@ def sync_sqlite_from_df(df: pd.DataFrame, onglet: str):
                 conn.execute(
                     "INSERT OR REPLACE INTO maintenance (Appartement, Statut, Raison) VALUES (?, ?, ?)",
                     (str(r.get("Appartement")), str(r.get("Statut", "")), str(r.get("Raison", ""))))
+            elif onglet in TABLES_GENERIQUES:
+                cle_prim, cols = TABLES_GENERIQUES[onglet]
+                if not str(r.get(cle_prim, "")).strip():
+                    continue
+                conn.execute(f"INSERT OR REPLACE INTO {onglet} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                             [_texte(r.get(c)) for c in cols])
             elif onglet == "cumul_ca_corrections":
                 if not str(r.get("Mois", "")).strip():
                     continue
                 conn.execute(
                     "INSERT OR REPLACE INTO cumul_ca_corrections (Mois, Cumul, Note, Date_Modif) VALUES (?, ?, ?, ?)",
                     (str(r.get("Mois")), num(r.get("Cumul")), str(r.get("Note", "") or ""), str(r.get("Date_Modif", "") or "")))
-        conn.commit()
+        conn.commit()  # une seule transaction : en cas d'erreur, rien n'est à moitié écrit
     except Exception:
-        pass
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -258,24 +351,45 @@ def charger_sqlite(onglet: str) -> pd.DataFrame:
 def session_api() -> requests.Session:
     s = requests.Session()
     s.headers.update({"Content-Type": "application/json"})
+    if CONFIG["API_TOKEN"]:
+        s.headers.update({"Authorization": f"Bearer {CONFIG['API_TOKEN']}"})
     return s
 
 
-def _envoyer_api(method: str, url: str, payload=None):
-    """Envoie une requête à SheetDB. Retourne la réponse si succès (2xx), sinon None."""
+# Résultats possibles d'un envoi
+ENVOI_OK, ENVOI_A_REESSAYER, ENVOI_REJETE = "ok", "reessayer", "rejete"
+
+
+def _envoyer_api(method: str, url: str, payload=None) -> tuple:
+    """Envoie une requête à SheetDB. Retourne (statut, réponse, code HTTP).
+    - ENVOI_OK : 2xx (ou DELETE d'une ligne déjà absente)
+    - ENVOI_A_REESSAYER : réseau coupé, délai dépassé, 5xx, 429 (quota) -> on garde en file
+    - ENVOI_REJETE : autre 4xx -> la requête est invalide, la renvoyer ne servira jamais à rien"""
     try:
-        r = session_api().request(method, url, json=payload, timeout=5)
-        if 200 <= r.status_code < 300 or (method == "DELETE" and r.status_code == 404):
-            return r
+        r = session_api().request(method, url, json=payload, timeout=8)
     except Exception:
-        pass
-    return None
+        return ENVOI_A_REESSAYER, None, None
+    if 200 <= r.status_code < 300 or (method == "DELETE" and r.status_code == 404):
+        return ENVOI_OK, r, r.status_code
+    if r.status_code == 429 or r.status_code >= 500:
+        return ENVOI_A_REESSAYER, r, r.status_code
+    return ENVOI_REJETE, r, r.status_code
 
 
 def nb_en_attente() -> int:
     conn = sqlite3.connect(DB_PATH)
     try:
         return conn.execute("SELECT COUNT(*) FROM sync_queue").fetchone()[0]
+    except Exception:
+        return 0
+    finally:
+        conn.close()
+
+
+def nb_rejets() -> int:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        return conn.execute("SELECT COUNT(*) FROM sync_rejets").fetchone()[0]
     except Exception:
         return 0
     finally:
@@ -295,13 +409,23 @@ def _mettre_en_attente(method: str, url: str, payload):
 
 
 def rejouer_file_attente() -> int:
-    """Renvoie les écritures en attente dans l'ordre. S'arrête au premier échec. Retourne le nombre restant."""
+    """Renvoie les écritures en attente dans l'ordre. S'arrête au premier échec réseau.
+    Une écriture refusée définitivement (4xx) est déplacée dans sync_rejets pour ne pas bloquer les suivantes.
+    Retourne le nombre restant (-1 en cas d'erreur)."""
+    verrou = verrou_sync()
+    if not verrou.acquire(blocking=False):
+        return nb_en_attente()  # un autre utilisateur est déjà en train de synchroniser
     conn = sqlite3.connect(DB_PATH)
     try:
-        rows = conn.execute("SELECT qid, method, url, payload FROM sync_queue ORDER BY qid").fetchall()
-        for qid, method, url, payload in rows:
-            if _envoyer_api(method, url, json.loads(payload) if payload else None) is None:
+        rows = conn.execute("SELECT qid, method, url, payload, created FROM sync_queue ORDER BY qid").fetchall()
+        for qid, method, url, payload, created in rows:
+            statut, rep, code = _envoyer_api(method, url, json.loads(payload) if payload else None)
+            if statut == ENVOI_A_REESSAYER:
                 break
+            if statut == ENVOI_REJETE:
+                conn.execute(
+                    "INSERT OR REPLACE INTO sync_rejets (qid, method, url, payload, created, code, erreur) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (qid, method, url, payload, created, code, (rep.text[:500] if rep is not None else "")))
             conn.execute("DELETE FROM sync_queue WHERE qid = ?", (qid,))
             conn.commit()
         return conn.execute("SELECT COUNT(*) FROM sync_queue").fetchone()[0]
@@ -309,18 +433,26 @@ def rejouer_file_attente() -> int:
         return -1
     finally:
         conn.close()
+        verrou.release()
 
 
-def _ecrire_api(method: str, url: str, payload) -> bool:
+def _ecrire_api(method: str, url: str, payload, silencieux: bool = False) -> bool:
     """Écrit vers SheetDB en respectant l'ordre de la file. Met en attente si échec."""
     if nb_en_attente() > 0:
         _mettre_en_attente(method, url, payload)
         envoye = rejouer_file_attente() == 0
     else:
-        envoye = _envoyer_api(method, url, payload) is not None
-        if not envoye:
+        statut, _, code = _envoyer_api(method, url, payload)
+        envoye = statut == ENVOI_OK
+        if statut == ENVOI_A_REESSAYER:
             _mettre_en_attente(method, url, payload)
-    if not envoye:
+        elif statut == ENVOI_REJETE:
+            if silencieux:
+                return False
+            st.error(f"❌ SheetDB a refusé l'enregistrement (erreur {code}). La donnée est gardée en local ; "
+                     "vérifiez les colonnes de la feuille Google.")
+            return False
+    if not envoye and not silencieux:
         st.toast("⚠️ SheetDB indisponible : enregistré en local, synchronisation automatique au retour du réseau.", icon="📴")
     return envoye
 
@@ -331,47 +463,103 @@ def charger(onglet: str) -> pd.DataFrame:
     if nb_en_attente() > 0 and rejouer_file_attente() != 0:
         return charger_sqlite(onglet)
     try:
-        r = session_api().get(f"{CONFIG['API_URL']}?sheet={onglet}", timeout=5)
-        if r.status_code == 200:
+        r = session_api().get(f"{CONFIG['API_URL']}?sheet={onglet}", timeout=8)
+        if r.status_code == 200 and isinstance(r.json(), list):
             df = pd.DataFrame(r.json())
-            sync_sqlite_from_df(df, onglet)
+            try:
+                # Copie exacte seulement si personne n'a mis d'écriture en file entre-temps
+                sync_sqlite_from_df(df, onglet, remplacer=nb_en_attente() == 0)
+            except Exception:
+                pass
             return df
     except Exception:
         pass
     return charger_sqlite(onglet)
 
 
-def sauver(ligne: dict, onglet: str) -> bool:
+# ---------------------------------------------------------------------
+# JOURNAL DES MODIFICATIONS : qui a fait quoi, quand, avec les valeurs avant → après
+# ---------------------------------------------------------------------
+def utilisateur_courant() -> str:
+    nom, login = st.session_state.get("user_name", ""), st.session_state.get("login", "")
+    return f"{nom} ({login})" if login else (nom or "Système")
+
+
+def journaliser(action: str, onglet: str, ligne_id, details: str = ""):
+    """Ajoute une entrée au journal (local + SheetDB). Ne bloque jamais l'action en cas d'échec."""
+    entree = {"id": f"LOG-{maintenant():%Y%m%d%H%M%S}-{uuid.uuid4().hex[:4].upper()}",
+              "Date": maintenant().strftime("%Y-%m-%d %H:%M:%S"), "Utilisateur": utilisateur_courant(),
+              "Action": action, "Onglet": onglet, "Ligne": str(ligne_id or ""), "Details": str(details)[:1500]}
+    try:
+        sync_sqlite_from_df(pd.DataFrame([entree]), "journal")
+        _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet=journal", {"data": [entree]}, silencieux=True)
+    except Exception:
+        pass
+
+
+def lire_ligne_locale(onglet: str, colonne_id: str, valeur_id) -> dict:
+    if onglet not in TABLES_AUTORISEES or colonne_id not in colonnes_table(onglet):
+        return {}
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        r = conn.execute(f"SELECT * FROM {onglet} WHERE {colonne_id} = ?", (str(valeur_id),)).fetchone()
+        return dict(r) if r else {}
+    except Exception:
+        return {}
+    finally:
+        conn.close()
+
+
+def _differe(a, b) -> bool:
+    try:
+        return abs(float(a) - float(b)) > 1e-6
+    except (TypeError, ValueError):
+        return _texte(a).strip() != _texte(b).strip()
+
+
+def _fmt_val(champ: str, v) -> str:
+    if champ in CHAMPS_MASQUES:
+        return "••••"
+    t = _texte(v).strip()
+    try:
+        f = float(t)
+        return f"{f:,.0f}".replace(",", " ") if f.is_integer() else t
+    except ValueError:
+        return t or "∅"
+
+
+def resume_ligne(onglet: str, ligne: dict) -> str:
+    """Description lisible d'une ligne pour le journal."""
+    g = lambda k: _fmt_val(k, ligne.get(k))
+    if onglet == "sejours":
+        return (f"{g('Client_Nom')} – {g('Appartement')} – du {g('Date_Entree')} au {g('Date_Sortie')} – "
+                f"{g('Montant_Total')} F – {g('Paiement')} ({g('Mode_Paiement')})")
+    if onglet == "depenses":
+        return f"{g('Date')} – {g('Motif')} – {g('Montant')} F – {g('Appartement')}"
+    return " ; ".join(f"{k} = {_fmt_val(k, v)}" for k, v in ligne.items())
+
+
+def sauver(ligne: dict, onglet: str, action: str = "Création") -> bool:
     try:
         sync_sqlite_from_df(pd.DataFrame([ligne]), onglet)
     except Exception:
         st.error("❌ Échec de l'enregistrement local.")
         return False
     _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet={onglet}", {"data": [ligne]})
+    if onglet != "journal":
+        journaliser(action, onglet, ligne.get(CLES_PRIMAIRES.get(onglet, "id")), resume_ligne(onglet, ligne))
     return True
 
 
-def patch_sejour(id_sej: str, patch_data: dict) -> bool:
-    cols = [k for k in patch_data if k in COLONNES_SEJOURS and k != "id"]
-    if not cols:
-        return False
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute(f"UPDATE sejours SET {', '.join(f'{k} = ?' for k in cols)} WHERE id = ?",
-                     [patch_data[k] for k in cols] + [id_sej])
-        conn.commit()
-    except Exception:
-        st.error("❌ Échec de la mise à jour locale.")
-        return False
-    finally:
-        conn.close()
-    _ecrire_api("PATCH", f"{CONFIG['API_URL']}/id/{urllib.parse.quote(str(id_sej))}?sheet=sejours", {"data": patch_data})
-    return True
+def patch_sejour(id_sej: str, patch_data: dict, action: str = "Modification") -> bool:
+    return patch_ligne("sejours", "id", id_sej, patch_data, action)
 
 
 def supprimer_ligne(onglet: str, colonne: str, valeur: str) -> bool:
-    if onglet not in TABLES_AUTORISEES or colonne not in ("id", "Appartement", "Mois"):
+    if onglet not in TABLES_AUTORISEES or colonne != CLES_PRIMAIRES.get(onglet):
         return False
+    avant = lire_ligne_locale(onglet, colonne, valeur)
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(f"DELETE FROM {onglet} WHERE {colonne} = ?", (valeur,))
@@ -382,6 +570,7 @@ def supprimer_ligne(onglet: str, colonne: str, valeur: str) -> bool:
     finally:
         conn.close()
     _ecrire_api("DELETE", f"{CONFIG['API_URL']}/{colonne}/{urllib.parse.quote(str(valeur))}?sheet={onglet}", None)
+    journaliser("Suppression", onglet, valeur, resume_ligne(onglet, avant) if avant else "")
     return True
 
 
@@ -395,12 +584,13 @@ def colonnes_table(onglet: str) -> list:
         conn.close()
 
 
-def patch_ligne(onglet: str, colonne_id: str, valeur_id: str, patch_data: dict) -> bool:
-    """Modifie une ligne existante (sans la supprimer) en local puis dans SheetDB."""
+def patch_ligne(onglet: str, colonne_id: str, valeur_id: str, patch_data: dict, action: str = "Modification") -> bool:
+    """Modifie une ligne existante (sans la supprimer) en local puis dans SheetDB, et note avant → après au journal."""
     cols_ok = colonnes_table(onglet)
     cols = [k for k in patch_data if k in cols_ok and k != colonne_id]
     if not cols or colonne_id not in cols_ok:
         return False
+    avant = lire_ligne_locale(onglet, colonne_id, valeur_id)
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(f"UPDATE {onglet} SET {', '.join(f'{k} = ?' for k in cols)} WHERE {colonne_id} = ?",
@@ -413,28 +603,139 @@ def patch_ligne(onglet: str, colonne_id: str, valeur_id: str, patch_data: dict) 
         conn.close()
     _ecrire_api("PATCH", f"{CONFIG['API_URL']}/{colonne_id}/{urllib.parse.quote(str(valeur_id))}?sheet={onglet}",
                 {"data": {k: patch_data[k] for k in cols}})
+    changements = [f"{k} : {_fmt_val(k, avant.get(k))} → {_fmt_val(k, patch_data[k])}"
+                   for k in cols if not avant or _differe(avant.get(k), patch_data[k])]
+    if changements and onglet != "journal":
+        prefixe = f"[{avant.get('Client_Nom')}] " if onglet == "sejours" and avant.get("Client_Nom") else ""
+        journaliser(action, onglet, valeur_id, prefixe + " ; ".join(changements))
+    return True
+
+
+def remplacer_ligne(onglet: str, ligne: dict, action: str = "Modification") -> bool:
+    """Crée ou remplace une ligne identifiée par sa clé primaire (DELETE puis POST côté SheetDB).
+    Fonctionne que la ligne existe ou non, y compris quand c'est rejoué plus tard depuis la file hors ligne
+    (un PATCH rejoué sur une ligne absente ne ferait rien)."""
+    cle_prim = CLES_PRIMAIRES[onglet]
+    valeur_id = str(ligne[cle_prim])
+    avant = lire_ligne_locale(onglet, cle_prim, valeur_id)
+    try:
+        sync_sqlite_from_df(pd.DataFrame([ligne]), onglet)
+    except Exception:
+        st.error("❌ Échec de l'enregistrement local.")
+        return False
+    _ecrire_api("DELETE", f"{CONFIG['API_URL']}/{cle_prim}/{urllib.parse.quote(valeur_id)}?sheet={onglet}", None)
+    _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet={onglet}", {"data": [ligne]})
+    changements = [f"{k} : {_fmt_val(k, avant.get(k))} → {_fmt_val(k, v)}"
+                   for k, v in ligne.items() if k != cle_prim and _differe(avant.get(k), v)]
+    if changements:
+        journaliser(action, onglet, valeur_id, " ; ".join(changements))
     return True
 
 
 def actualiser_maintenance(appartement: str, statut: str, raison: str) -> bool:
-    sync_sqlite_from_df(pd.DataFrame([{"Appartement": appartement, "Statut": statut, "Raison": raison}]), "maintenance")
-    url = f"{CONFIG['API_URL']}/Appartement/{urllib.parse.quote(appartement)}?sheet=maintenance"
-    payload = {"data": {"Statut": statut, "Raison": raison}}
-    ligne = {"Appartement": appartement, "Statut": statut, "Raison": raison}
-    if nb_en_attente() > 0:
-        _ecrire_api("PATCH", url, payload)
-        return True
-    res = _envoyer_api("PATCH", url, payload)
-    if res is None:
-        _ecrire_api("PATCH", url, payload)  # réseau KO -> file d'attente
-    else:
-        try:
-            maj = int(res.json().get("updated", 1))
-        except Exception:
-            maj = 1
-        if maj == 0:  # ligne inexistante côté SheetDB -> création
-            _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet=maintenance", {"data": [ligne]})
-    return True
+    return remplacer_ligne("maintenance", {"Appartement": appartement, "Statut": statut, "Raison": raison},
+                           action="Maintenance")
+
+
+
+# =====================================================================
+# PARAMÈTRES (tarifs par appartement, commission) — modifiables par la Direction
+# =====================================================================
+def parametres() -> dict:
+    df = charger("parametres")
+    if df is None or df.empty or "cle" not in df.columns:
+        return {}
+    return {str(r.get("cle")): _texte(r.get("valeur")) for _, r in df.iterrows()}
+
+
+def prix_nuitee(appartement: str = None, params: dict = None) -> float:
+    """Prix propre à l'appartement s'il est défini, sinon le tarif général, sinon la valeur du code."""
+    p = parametres() if params is None else params
+    general = num(p.get("PRIX_NUITEE"), CONFIG["PRIX_NUITEE"]) or CONFIG["PRIX_NUITEE"]
+    if appartement:
+        propre = num(p.get(f"PRIX_NUITEE:{appartement}"), 0)
+        if propre > 0:
+            return propre
+    return general
+
+
+def taux_commission(params: dict = None) -> float:
+    p = parametres() if params is None else params
+    pct = num(p.get("TAUX_COMMISSION_PCT"), CONFIG["TAUX_COMMISSION"] * 100)
+    return max(0.0, min(pct, 100.0)) / 100
+
+
+def enregistrer_parametre(cle: str, valeur) -> bool:
+    return remplacer_ligne("parametres", {"cle": cle, "valeur": _texte(valeur)}, action="Tarif / paramètre")
+
+
+# =====================================================================
+# COMPTES UTILISATEURS (un compte par employé, mots de passe hachés)
+# =====================================================================
+def hacher_mdp(mdp: str) -> str:
+    """PBKDF2-SHA256 salé : le mot de passe lui-même n'est jamais stocké."""
+    sel = secrets_mod.token_hex(16)
+    h = hashlib.pbkdf2_hmac("sha256", mdp.encode(), bytes.fromhex(sel), 200_000).hex()
+    return f"pbkdf2${sel}${h}"
+
+
+def verifier_mdp(mdp: str, stocke: str) -> bool:
+    try:
+        _, sel, h = str(stocke).split("$", 2)
+        calcule = hashlib.pbkdf2_hmac("sha256", mdp.encode(), bytes.fromhex(sel), 200_000).hex()
+        return hmac.compare_digest(calcule, h)
+    except Exception:
+        return False
+
+
+def mdp_valide(mdp: str) -> str:
+    """Retourne un message d'erreur, ou "" si le mot de passe est acceptable."""
+    if len(mdp) < 8:
+        return "Le mot de passe doit faire au moins 8 caractères."
+    if mdp.isdigit() or mdp.isalpha():
+        return "Mélangez lettres et chiffres."
+    return ""
+
+
+def lister_utilisateurs() -> pd.DataFrame:
+    df = charger("utilisateurs")
+    if df is None or df.empty or "login" not in df.columns:
+        return pd.DataFrame(columns=TABLES_GENERIQUES["utilisateurs"][1])
+    return df
+
+
+def trouver_compte(login: str):
+    """Compte actif ou non correspondant à l'identifiant, ou None. « admin » = compte de secours (Secrets)."""
+    login = (login or "").strip().lower()
+    if not login:
+        return None
+    if login == SUPER_ADMIN["login"]:
+        return dict(SUPER_ADMIN)
+    df = lister_utilisateurs()
+    lignes = df[df["login"].astype(str).str.lower() == login]
+    if lignes.empty:
+        return None
+    r = lignes.iloc[0]
+    return {"login": login, "nom": _texte(r.get("nom")) or login, "role": "admin" if _texte(r.get("role")) == "admin" else "employe",
+            "mdp_hash": _texte(r.get("mdp_hash")), "actif": _texte(r.get("actif")) != "Non",
+            "a_changer": _texte(r.get("a_changer")) == "Oui", "super": False}
+
+
+def verifier_connexion(compte: dict, mdp: str) -> bool:
+    if compte.get("super"):
+        return hmac.compare_digest(mdp.encode(), compte["mdp"].encode())
+    return verifier_mdp(mdp, compte.get("mdp_hash", ""))
+
+
+def empreinte_compte(compte: dict) -> str:
+    """Change dès que le mot de passe change : sert à invalider les anciens cookies."""
+    base = compte["mdp"] if compte.get("super") else compte.get("mdp_hash", "")
+    return hashlib.sha256(base.encode()).hexdigest()
+
+
+def changer_mdp(login: str, nouveau: str, a_changer: bool = False, action: str = "Mot de passe changé") -> bool:
+    return patch_ligne("utilisateurs", "login", login,
+                       {"mdp_hash": hacher_mdp(nouveau), "a_changer": "Oui" if a_changer else "Non"}, action=action)
 
 
 # =====================================================================
@@ -528,10 +829,7 @@ def charger_corrections_cumul() -> dict:
 
 def enregistrer_correction_cumul(mois: str, valeur: float, note: str):
     ligne = {"Mois": mois, "Cumul": float(valeur), "Note": note, "Date_Modif": maintenant().strftime("%d/%m/%Y %H:%M")}
-    sync_sqlite_from_df(pd.DataFrame([ligne]), "cumul_ca_corrections")
-    # Remplacement complet côté SheetDB : fonctionne que la ligne existe ou non, et reste correct si rejoué hors ligne.
-    _ecrire_api("DELETE", f"{CONFIG['API_URL']}/Mois/{urllib.parse.quote(mois)}?sheet=cumul_ca_corrections", None)
-    _ecrire_api("POST", f"{CONFIG['API_URL']}?sheet=cumul_ca_corrections", {"data": [ligne]})
+    remplacer_ligne("cumul_ca_corrections", ligne, action="Correction du cumul")
     st.cache_data.clear()
 
 
@@ -592,24 +890,35 @@ def get_chat_messages() -> list:
 
 
 def save_chat_message(msg: dict):
-    msgs = get_chat_messages()
-    msgs.append(msg)
-    _ecrire_json(CHAT_DB_PATH, msgs[-500:])  # on garde les 500 derniers messages
+    # Lecture + écriture sous verrou : deux messages envoyés en même temps ne s'écrasent plus
+    with verrou_fichiers():
+        msgs = get_chat_messages()
+        msgs.append(msg)
+        retires, msgs = msgs[:-500], msgs[-500:]  # on garde les 500 derniers messages
+        _ecrire_json(CHAT_DB_PATH, msgs)
+    for ancien in retires:  # supprime aussi les photos / vocaux des messages sortis de l'historique
+        _supprimer_media(ancien)
+
+
+def _supprimer_media(msg: dict):
+    if msg.get("type") in ("image", "audio"):
+        chemin = str(msg.get("content") or "")
+        if chemin.startswith(CHAT_MEDIA_DIR) and os.path.exists(chemin):
+            try:
+                os.remove(chemin)
+            except Exception:
+                pass
 
 
 def delete_chat_message(msg_id: str):
-    msgs = get_chat_messages()
-    cible = next((m for m in msgs if m.get("id") == msg_id), None)
-    if cible:
+    with verrou_fichiers():
+        msgs = get_chat_messages()
+        cible = next((m for m in msgs if m.get("id") == msg_id), None)
+        if not cible:
+            return
         msgs.remove(cible)
-        if cible.get("type") in ("image", "audio"):
-            chemin = cible.get("content")
-            if chemin and os.path.exists(chemin):
-                try:
-                    os.remove(chemin)
-                except Exception:
-                    pass
         _ecrire_json(CHAT_DB_PATH, msgs)
+    _supprimer_media(cible)
 
 
 def nouveau_message(type_msg: str, contenu: str, sender: str = None) -> dict:
@@ -618,6 +927,7 @@ def nouveau_message(type_msg: str, contenu: str, sender: str = None) -> dict:
         "timestamp": maintenant().strftime("%d/%m/%Y à %H:%M"),
         "sender": sender or st.session_state.role,
         "author": "Système" if sender == "System" else st.session_state.get("user_name", ""),
+        "login": "" if sender == "System" else st.session_state.get("login", ""),
         "type": type_msg,
         "content": contenu,
     }
@@ -630,22 +940,26 @@ def notifier_nouvelle_occupation(appart: str, client: str, employe: str, de: str
         f"📢 **NOTIFICATION DE SÉJOUR** : l'appartement **{appart}** a été marqué **OCCUPÉ** par **{emp_str}** "
         f"(Client : **{client}**, du {de} au {ds}).",
         sender="System"))
-    notifs = _lire_json(NOTIFICATION_OCCUPATION_FILE)
-    notifs.insert(0, {
-        "id": uuid.uuid4().hex, "appart": appart, "client": client, "employe": emp_str,
-        "de": de, "ds": ds, "timestamp": maintenant().strftime("%d/%m/%Y %H:%M"),
-    })
-    _ecrire_json(NOTIFICATION_OCCUPATION_FILE, notifs[:10])
+    with verrou_fichiers():
+        notifs = _lire_json(NOTIFICATION_OCCUPATION_FILE)
+        notifs.insert(0, {
+            "id": uuid.uuid4().hex, "appart": appart, "client": client, "employe": emp_str,
+            "de": de, "ds": ds, "timestamp": maintenant().strftime("%d/%m/%Y %H:%M"),
+        })
+        _ecrire_json(NOTIFICATION_OCCUPATION_FILE, notifs[:10])
 
 
 # =====================================================================
 # ÉTAT DES APPARTEMENTS (occupation, maintenance, alertes 11h00)
 # =====================================================================
 def obtenir_etats() -> tuple:
+    """Retourne (bloques, occupes, a_venir).
+    - occupes : séjours « En cours » déjà commencés (date d'entrée <= aujourd'hui)
+    - a_venir : réservations « En cours » qui commencent plus tard (l'appartement reste libre d'ici là)"""
     df_s = charger("sejours")
     df_m = charger("maintenance")
     now = maintenant()
-    bloques, occupes = {}, {}
+    bloques, occupes, a_venir = {}, {}, []
 
     if not df_m.empty and "Statut" in df_m.columns:
         for _, row in df_m.iterrows():
@@ -657,9 +971,18 @@ def obtenir_etats() -> tuple:
             d_sor, d_ent = parse_date(row.get("Date_Sortie")), parse_date(row.get("Date_Entree"))
             if not d_sor:
                 continue
+            app = str(row.get("Appartement"))
+            if d_ent and d_ent > now.date():
+                a_venir.append({"appart": app, "client": str(row.get("Client_Nom", "")), "debut": d_ent, "fin": d_sor,
+                                "paiement": str(row.get("Paiement", "Non Payé"))})
+                continue
+            # Deux séjours « En cours » sur le même appartement (check-out oublié) :
+            # on affiche celui qui se termine le plus tôt, pour que le retard soit visible.
+            if app in occupes and occupes[app]["_d_sor"] <= d_sor:
+                continue
             h_lib = CONFIG["TZ_BF"].localize(datetime.combine(d_sor, time(11, 0)))
             retard = now >= h_lib
-            occupes[str(row.get("Appartement"))] = {
+            occupes[app] = {
                 "debut": d_ent.strftime("%d/%m/%Y") if d_ent else str(row.get("Date_Entree", "")),
                 "fin": h_lib.strftime("%d/%m/%Y à 11h00"),
                 "nuits": max(1, (d_sor - d_ent).days) if d_ent else None,
@@ -672,15 +995,54 @@ def obtenir_etats() -> tuple:
                 "employe_nom": str(row.get("Employe_Nom", "")),
                 "retard": retard,
                 "depart_aujourdhui": now.date() == d_sor and not retard,
+                "_d_ent": d_ent, "_d_sor": d_sor,
             }
-    return bloques, occupes
+    a_venir.sort(key=lambda r: r["debut"])
+    return bloques, occupes, a_venir
+
+
+def calculer_alertes(occupes: dict) -> list:
+    """Séjours à libérer (à partir de 10h55 le jour du départ, ou en retard) qui concernent l'utilisateur."""
+    now = maintenant()
+    user_curr = st.session_state.get("user_name", "").strip().lower()
+    est_adm = st.session_state.get("role") == "admin"
+    alertes = []
+    for app_name, info in occupes.items():
+        bientot = info["retard"] or (info["depart_aujourdhui"] and now.time() >= time(10, 55))
+        emp = info["employe_nom"].strip().lower()
+        concerne = est_adm or not emp or emp == user_curr or (user_curr and (user_curr in emp or emp in user_curr))
+        if bientot and concerne:
+            alertes.append((app_name, info))
+    return alertes
+
+
+def conflit_reservation(app: str, d_ent: date, d_sor: date, exclure_id: str = None):
+    """Retourne le séjour « En cours » qui chevauche [d_ent, d_sor[ dans cet appartement, ou None."""
+    df_s = charger("sejours")
+    if df_s.empty or not {"Appartement", "Statut"}.issubset(df_s.columns):
+        return None
+    for _, r in df_s[(df_s["Appartement"] == app) & (df_s["Statut"] == "En cours")].iterrows():
+        if exclure_id and str(r.get("id")) == str(exclure_id):
+            continue
+        e, s = parse_date(r.get("Date_Entree")), parse_date(r.get("Date_Sortie"))
+        if e and s and d_ent < s and d_sor > e:
+            return r
+    return None
 
 
 # =====================================================================
 # GÉNÉRATION PDF (compatible fpdf 1.7 et fpdf2)
 # =====================================================================
+_REMPLACEMENTS_PDF = str.maketrans({
+    "’": "'", "‘": "'", "“": '"', "”": '"', "–": "-", "—": "-", "…": "...",
+    "œ": "oe", "Œ": "OE", " ": " ", " ": " ", "€": "EUR",
+})
+
+
 def clean_txt(text) -> str:
-    return str(text).encode("latin-1", "replace").decode("latin-1")
+    """Les polices de base du PDF ne connaissent que le latin-1 : on remplace d'abord les caractères
+    courants (apostrophe typographique de WhatsApp, tirets, « œ »…) au lieu de les transformer en « ? »."""
+    return str(text).translate(_REMPLACEMENTS_PDF).encode("latin-1", "replace").decode("latin-1")
 
 
 def pdf_vers_bytes(pdf: FPDF) -> bytes:
@@ -802,8 +1164,9 @@ def generer_recu_pdf(info: dict, appart: str) -> bytes:
     pdf.ln(8)
 
     montant = int(num(info.get("montant")))
-    nuits = info.get("nuits") or (montant // CONFIG["PRIX_NUITEE"] if CONFIG["PRIX_NUITEE"] else 0)
-    prix_unitaire = montant / nuits if nuits else CONFIG["PRIX_NUITEE"]
+    tarif = prix_nuitee(appart)
+    nuits = info.get("nuits") or (int(montant // tarif) if tarif else 0)
+    prix_unitaire = montant / nuits if nuits else tarif
 
     pdf.set_font("Arial", "B", 11)
     pdf.set_fill_color(236, 240, 241)
@@ -943,7 +1306,9 @@ def generer_registre_police_pdf(df_sejours: pd.DataFrame, periode_label: str) ->
 # =====================================================================
 def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 0, avec_scan: bool = False):
     """Formulaire de nouveau client. Une seule version, utilisée par le tableau de bord et la page d'enregistrement."""
-    with st.form(f"form_enreg_{cle}", clear_on_submit=True):
+    # Le formulaire n'est vidé qu'après un enregistrement réussi (avant, une simple erreur de saisie effaçait tout).
+    gen = st.session_state.setdefault(f"gen_form_{cle}", 0)
+    with st.form(f"form_enreg_{cle}_{gen}"):
         st.markdown("###### 👤 Client")
         c1, c2, c3 = st.columns(3)
         with c1:
@@ -964,7 +1329,8 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
             else:
                 app = appartements[0]
                 st.text_input("Appartement attribué", value=app, disabled=True)
-            st.caption(f"Tarif : {fmt_f(CONFIG['PRIX_NUITEE'])} / nuit")
+            params = parametres()
+            st.caption("Tarif / nuit : " + " · ".join(f"{a} : {fmt_f(prix_nuitee(a, params), ' F')}" for a in appartements))
 
         st.markdown("###### 💳 Paiement & suivi")
         c4, c5, c6 = st.columns(3)
@@ -972,10 +1338,12 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
             statut_paiement = st.selectbox("Statut du paiement", ["Non Payé", "Payé"])
             mode_paiement = st.selectbox("Mode de règlement", MODES_PAIEMENT)
         with c5:
-            enom = st.text_input("Employé responsable", value=st.session_state.get("user_name", ""))
+            # L'employé est celui qui est connecté (traçabilité) : plus de saisie libre du nom
+            st.text_input("Employé responsable", value=st.session_state.get("user_name", ""), disabled=True)
+            enom = st.session_state.get("user_name", "")
             etel = st.text_input("Téléphone de l'employé")
         with c6:
-            dnom = st.text_input("Démarcheur (optionnel)", help=f"Commission de {int(CONFIG['TAUX_COMMISSION'] * 100)} % si renseigné")
+            dnom = st.text_input("Démarcheur (optionnel)", help=f"Commission de {taux_commission(params) * 100:g} % si renseigné")
             dtel = st.text_input("Téléphone du démarcheur")
         rais_s = st.text_area("Raison du séjour", height=70)
 
@@ -984,7 +1352,7 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
             st.markdown("###### 📸 Pièce d'identité (photo ou scan)")
             s1, s2 = st.columns(2)
             scan_cam = s1.camera_input("Prendre la pièce en photo")
-            scan_file = s2.file_uploader("Ou importer une photo (JPG, PNG)", type=["png", "jpg", "jpeg"], key=f"scan_{cle}")
+            scan_file = s2.file_uploader("Ou importer une photo (JPG, PNG)", type=["png", "jpg", "jpeg"], key=f"scan_{cle}_{gen}")
             scan_img = scan_cam or scan_file
 
         valider = st.form_submit_button("VALIDER L'ENREGISTREMENT ✅", use_container_width=True, type="primary")
@@ -995,23 +1363,27 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
         st.warning("Veuillez remplir les champs obligatoires (*).")
         return
 
+    if app in obtenir_etats()[0]:
+        st.error(f"⛔ {app} est en maintenance : impossible d'y enregistrer un client.")
+        return
+
     # Vérifie qu'aucun séjour en cours ne chevauche ces dates dans cet appartement
     dsor = dent + timedelta(days=int(nuits))
-    df_s = charger("sejours")
-    if not df_s.empty and {"Appartement", "Statut"}.issubset(df_s.columns):
-        for _, r in df_s[(df_s["Appartement"] == app) & (df_s["Statut"] == "En cours")].iterrows():
-            e, s = parse_date(r.get("Date_Entree")), parse_date(r.get("Date_Sortie"))
-            if e and s and dent < s and dsor > e:
-                st.error(f"⛔ {app} est déjà réservé pour {r.get('Client_Nom', '')} du {e:%d/%m/%Y} au {s:%d/%m/%Y}.")
-                return
+    conflit = conflit_reservation(app, dent, dsor)
+    if conflit is not None:
+        e, s = parse_date(conflit.get("Date_Entree")), parse_date(conflit.get("Date_Sortie"))
+        st.error(f"⛔ {app} est déjà réservé pour {conflit.get('Client_Nom', '')} du {e:%d/%m/%Y} au {s:%d/%m/%Y}.")
+        return
 
-    total = int(nuits) * CONFIG["PRIX_NUITEE"]
-    comm = total * CONFIG["TAUX_COMMISSION"] if dnom.strip() else 0
+    params = parametres()
+    total = round(int(nuits) * prix_nuitee(app, params))
+    comm = round(total * taux_commission(params)) if dnom.strip() else 0
     nouvel_id = f"VIP-{uuid.uuid4().hex[:6].upper()}"
 
     piece_path = ""
     if scan_img is not None:
-        piece_path = os.path.join(ID_SCANS_DIR, f"{nouvel_id}_scan.jpg")
+        ext = ".png" if str(getattr(scan_img, "type", "")).endswith("png") else ".jpg"
+        piece_path = os.path.join(ID_SCANS_DIR, f"{nouvel_id}_scan{ext}")
         try:
             with open(piece_path, "wb") as f_out:
                 f_out.write(scan_img.getbuffer())
@@ -1020,7 +1392,7 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
 
     data = {
         "id": nouvel_id, "Client_Nom": nom.strip(), "Date_Naissance": str(dnais), "Provenance": prov,
-        "Piece_Type": piece, "Piece_Num": pnum.strip(), "Tel_Client": f"{indicatif}{tel}".replace(" ", ""),
+        "Piece_Type": piece, "Piece_Num": pnum.strip(), "Tel_Client": normaliser_tel(indicatif, tel),
         "Date_Entree": str(dent), "Date_Sortie": str(dsor), "Raison": rais_s, "Appartement": app,
         "Employe_Nom": enom, "Employe_Tel": etel,
         "Demarcheur_Nom": dnom.strip() or "Aucun", "Demarcheur_Tel": dtel.strip() or "Aucun",
@@ -1030,6 +1402,7 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
     if sauver(data, "sejours"):
         notifier_nouvelle_occupation(app, nom.strip(), enom, f"{dent:%d/%m/%Y}", f"{dsor:%d/%m/%Y}")
         st.session_state.appart_cible = None
+        st.session_state[f"gen_form_{cle}"] = gen + 1  # nouveau formulaire vide
         st.success(f"✅ Séjour enregistré : {nom.strip()} – {app} – {fmt_f(total)}")
         pause_et_relancer(1.2)
 
@@ -1064,8 +1437,8 @@ def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None,
                 cur = str(row.get("Appartement", apps[0]))
                 e_app = st.selectbox("Appartement", apps, index=apps.index(cur) if cur in apps else 0)
             e_montant = st.number_input("Montant total (F CFA)", min_value=0, step=1000,
-                                        value=int(num(row.get("Montant_Total"), nuits_val * CONFIG["PRIX_NUITEE"])),
-                                        help="Pensez à ajuster le montant si vous changez le nombre de nuits.")
+                                        value=int(num(row.get("Montant_Total"), nuits_val * prix_nuitee(str(row.get("Appartement", ""))))),
+                                        help="Si vous changez le nombre de nuits sans toucher au montant, il est recalculé automatiquement.")
             e_paiement = st.selectbox("Statut du paiement", ["Non Payé", "Payé"], index=1 if est_paye(row.get("Paiement")) else 0)
             m_act = str(row.get("Mode_Paiement", "Espèces"))
             e_mode_p = st.selectbox("Mode de règlement", MODES_PAIEMENT, index=MODES_PAIEMENT.index(m_act) if m_act in MODES_PAIEMENT else 0)
@@ -1089,6 +1462,23 @@ def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None,
         return True
     if sauvegarder:
         dsor = e_dent + timedelta(days=int(e_nuits))
+        montant_initial = int(num(row.get("Montant_Total"), nuits_val * prix_nuitee(str(row.get("Appartement", "")))))
+        comm_initiale = int(num(row.get("Commission")))
+        # Prolongation : si le nombre de nuits change mais que le montant n'a pas été touché,
+        # on recalcule montant et commission au même prix par nuit (oubli fréquent).
+        if int(e_nuits) != nuits_val and int(e_montant) == montant_initial:
+            prix_nuit = montant_initial / nuits_val if montant_initial else prix_nuitee(e_app)
+            e_montant = round(prix_nuit * int(e_nuits))
+            if int(e_comm) == comm_initiale and comm_initiale:
+                e_comm = round(comm_initiale / nuits_val * int(e_nuits))
+            st.info(f"💡 Montant recalculé pour {int(e_nuits)} nuit(s) : {fmt_f(e_montant)}")
+        statut_final = e_statut or str(row.get("Statut", ""))
+        if statut_final == "En cours":
+            conflit = conflit_reservation(e_app, e_dent, dsor, exclure_id=id_sej)
+            if conflit is not None:
+                st.error(f"⛔ Conflit : {e_app} est déjà réservé pour {conflit.get('Client_Nom', '')} "
+                         f"du {conflit.get('Date_Entree', '')} au {conflit.get('Date_Sortie', '')}.")
+                return False
         maj = {
             "Client_Nom": e_nom, "Date_Naissance": str(e_dnais), "Provenance": e_prov, "Piece_Type": e_piece,
             "Piece_Num": e_pnum, "Tel_Client": e_tel, "Date_Entree": str(e_dent), "Date_Sortie": str(dsor),
@@ -1142,74 +1532,157 @@ st.markdown("""
 # =====================================================================
 # AUTHENTIFICATION (cookie signé : impossible de se donner le rôle admin en modifiant le cookie)
 # =====================================================================
-def signer(valeur: str) -> str:
-    return hmac.new(COOKIE_SECRET.encode(), valeur.encode(), hashlib.sha256).hexdigest()[:32]
+def signer(valeur: str, compte: dict) -> str:
+    """Signature HMAC. La clé inclut l'empreinte du mot de passe du compte : changer un mot de passe
+    déconnecte automatiquement tous les appareils restés connectés avec ce compte."""
+    cle = f"{COOKIE_SECRET}|{empreinte_compte(compte)}".encode()
+    return hmac.new(cle, valeur.encode(), hashlib.sha256).hexdigest()[:32]
 
 
-def cookie_role_valide(contenu) -> str:
+def creer_cookie_session(compte: dict) -> str:
+    exp = int(time_mod.time()) + COOKIE_JOURS * 86400
+    return f"{compte['login']}|{exp}|{signer(compte['login'] + '|' + str(exp), compte)}"
+
+
+def compte_depuis_cookie(contenu):
+    """Format « identifiant|expiration|signature ». Refuse un cookie modifié, expiré, d'un compte désactivé
+    ou signé avant un changement de mot de passe."""
     try:
-        role, sig = str(contenu).split("|", 1)
-        if role in ("admin", "employe") and hmac.compare_digest(sig, signer(role)):
-            return role
+        login, exp, sig = str(contenu).split("|", 2)
+        compte = trouver_compte(login)
+        if (compte and compte["actif"] and int(exp) > time_mod.time()
+                and hmac.compare_digest(sig, signer(f"{login}|{exp}", compte))):
+            return compte
     except Exception:
         pass
     return None
 
 
-cookie_manager = stx.CookieManager(key="cookie_manager")
+@st.cache_resource
+def echecs_connexion() -> dict:
+    """Échecs de connexion récents, partagés entre toutes les sessions (anti-force brute)."""
+    return {}
 
-for cle_init, val_init in (("auth", False), ("role", None), ("user_name", ""),
+
+MAX_ECHECS, FENETRE_ECHECS = 5, 600  # 5 essais ratés -> blocage 10 minutes
+
+
+def connexion_bloquee(identifiant: str) -> int:
+    """Retourne le nombre de secondes de blocage restantes (0 si pas bloqué)."""
+    maintenant_s = time_mod.time()
+    essais = [t for t in echecs_connexion().get(identifiant, []) if maintenant_s - t < FENETRE_ECHECS]
+    echecs_connexion()[identifiant] = essais
+    if len(essais) >= MAX_ECHECS:
+        return int(FENETRE_ECHECS - (maintenant_s - essais[0]))
+    return 0
+
+
+cookie_manager = stx.CookieManager(key="cookie_manager")
+expiration = datetime.now() + timedelta(days=COOKIE_JOURS)
+
+for cle_init, val_init in (("auth", False), ("role", None), ("user_name", ""), ("login", ""),
                            ("page_active", PAGES[0]), ("appart_cible", None),
-                           ("selected_app", None), ("editing_search_id", None)):
+                           ("selected_app", None), ("editing_search_id", None),
+                           ("alarme_muette", False)):
     if cle_init not in st.session_state:
         st.session_state[cle_init] = val_init
 
+
+def ouvrir_session(compte: dict):
+    st.session_state.auth = True
+    st.session_state.login = compte["login"]
+    st.session_state.role = compte["role"]
+    st.session_state.user_name = compte["nom"]
+
+
+def deconnecter():
+    for nom_cookie_a_suppr in ("auth_session", "auth_role", "auth_user_name"):  # (les 2 derniers : anciennes versions)
+        try:
+            cookie_manager.delete(nom_cookie_a_suppr, key=f"del_{nom_cookie_a_suppr}")
+        except Exception:
+            pass
+    st.session_state.auth, st.session_state.role, st.session_state.user_name, st.session_state.login = False, None, "", ""
+    st.session_state.page_active = PAGES[0]
+    time_mod.sleep(0.5)
+    st.rerun()
+
+
 if not st.session_state.auth:
-    role_cookie = cookie_role_valide(cookie_manager.get(cookie="auth_role"))
-    if role_cookie:
-        st.session_state.auth, st.session_state.role = True, role_cookie
-
-if not st.session_state.user_name:
-    nom_cookie = cookie_manager.get(cookie="auth_user_name")
-    if nom_cookie:
-        st.session_state.user_name = str(nom_cookie)
-
-expiration = datetime.now() + timedelta(days=30)
+    compte_cookie = compte_depuis_cookie(cookie_manager.get(cookie="auth_session"))
+    if compte_cookie:
+        ouvrir_session(compte_cookie)
+else:
+    # À chaque affichage : un compte désactivé ou supprimé est déconnecté, un changement de rôle s'applique.
+    compte_actuel = trouver_compte(st.session_state.login)
+    if not compte_actuel or not compte_actuel["actif"]:
+        deconnecter()
+    ouvrir_session(compte_actuel)
 
 if not st.session_state.auth:
     st.title("🔐 Résidence PARADISO")
-    st.markdown("Veuillez entrer vos identifiants pour accéder à l'interface de gestion.")
+    st.markdown("Connectez-vous avec **votre** identifiant personnel (demandez-le à la Direction).")
     col_login, _ = st.columns([1, 2])
     with col_login:
         with st.form("login_form"):
             u = st.text_input("Identifiant")
             p = st.text_input("Mot de passe", type="password")
             if st.form_submit_button("Se connecter 🚀", use_container_width=True, type="primary"):
-                compte = COMPTES.get(u.strip())
-                if compte and hmac.compare_digest(p, compte["mdp"]):
-                    st.session_state.auth, st.session_state.role = True, compte["role"]
-                    cookie_manager.set("auth_role", f"{compte['role']}|{signer(compte['role'])}", expires_at=expiration, key="set_role")
+                ident = u.strip().lower()
+                attente = connexion_bloquee(ident)
+                compte = trouver_compte(ident)
+                if attente:
+                    st.error(f"⛔ Trop d'essais ratés. Réessayez dans {attente // 60 + 1} minute(s).")
+                elif compte and compte["actif"] and verifier_connexion(compte, p):
+                    echecs_connexion().pop(ident, None)
+                    ouvrir_session(compte)
+                    journaliser("Connexion", "utilisateurs", compte["login"], "")
+                    cookie_manager.set("auth_session", creer_cookie_session(compte), expires_at=expiration, key="set_session")
                     time_mod.sleep(0.5)
                     st.rerun()
                 else:
-                    st.error("❌ Identifiants incorrects. Accès refusé.")
+                    echecs_connexion().setdefault(ident, []).append(time_mod.time())
+                    time_mod.sleep(1)  # ralentit les essais automatiques
+                    st.error("❌ Identifiants incorrects, ou compte désactivé.")
     st.stop()
 
-if not st.session_state.user_name.strip():
-    st.title("👤 Configuration de votre session")
-    st.markdown("Saisissez votre nom et prénom. Ils seront associés aux fiches clients que vous enregistrerez.")
-    col_nom, _ = st.columns([1.2, 2])
-    with col_nom:
-        with st.form("username_form"):
-            nom_utilisateur = st.text_input("Nom & prénom de l'utilisateur *")
-            if st.form_submit_button("Valider et accéder à l'application 🚀", use_container_width=True, type="primary"):
-                if not nom_utilisateur.strip():
-                    st.error("Veuillez saisir votre nom.")
-                else:
-                    st.session_state.user_name = nom_utilisateur.strip()
-                    cookie_manager.set("auth_user_name", nom_utilisateur.strip(), expires_at=expiration, key="set_name")
-                    time_mod.sleep(0.5)
-                    st.rerun()
+
+def formulaire_changement_mdp(cle: str, impose: bool = False):
+    """Changement de son propre mot de passe (les comptes du tableau « utilisateurs » uniquement)."""
+    with st.form(f"form_mdp_{cle}", clear_on_submit=True):
+        actuel = "" if impose else st.text_input("Mot de passe actuel", type="password")
+        nouveau = st.text_input("Nouveau mot de passe", type="password", help="8 caractères minimum, lettres et chiffres")
+        confirmation = st.text_input("Confirmez le nouveau mot de passe", type="password")
+        ok = st.form_submit_button("Changer le mot de passe 🔑", type="primary", use_container_width=True)
+    if not ok:
+        return
+    compte = trouver_compte(st.session_state.login)
+    erreur = mdp_valide(nouveau)
+    if not impose and not verifier_connexion(compte, actuel):
+        st.error("Mot de passe actuel incorrect.")
+    elif erreur:
+        st.error(erreur)
+    elif nouveau != confirmation:
+        st.error("Les deux nouveaux mots de passe ne sont pas identiques.")
+    elif changer_mdp(compte["login"], nouveau):
+        st.cache_data.clear()
+        # Nouveau cookie : l'ancien est devenu invalide avec le changement de mot de passe
+        cookie_manager.set("auth_session", creer_cookie_session(trouver_compte(compte["login"])),
+                           expires_at=expiration, key=f"set_session_{cle}")
+        st.success("✅ Mot de passe changé.")
+        time_mod.sleep(0.8)
+        st.rerun()
+
+
+compte_session = trouver_compte(st.session_state.login)
+if compte_session.get("a_changer"):
+    st.title("🔑 Choisissez votre mot de passe")
+    st.info(f"Bonjour **{esc(compte_session['nom'])}**. Vous utilisez un mot de passe provisoire donné par la Direction : "
+            "choisissez-en un personnel que vous seul connaissez.")
+    col_mdp, _ = st.columns([1.2, 2])
+    with col_mdp:
+        formulaire_changement_mdp("impose", impose=True)
+        if st.button("Se déconnecter"):
+            deconnecter()
     st.stop()
 
 
@@ -1217,13 +1690,20 @@ if not st.session_state.user_name.strip():
 # APPLICATION (utilisateur connecté)
 # =====================================================================
 est_admin = st.session_state.role == "admin"
-bloques, occupes = obtenir_etats()
+bloques, occupes, a_venir = obtenir_etats()
 now_bf = maintenant()
 
 # ---------- Barre latérale ----------
 st.sidebar.image("https://img.icons8.com/color/96/city-buildings.png", width=64)
-st.sidebar.markdown(f"### Résidence PARADISO\n👤 **{st.session_state.user_name}**  \nRôle : `{st.session_state.role.upper()}`")
+st.sidebar.markdown(f"### Résidence PARADISO\n👤 **{esc(st.session_state.user_name)}** (`{st.session_state.login}`)  \n"
+                    f"Rôle : `{st.session_state.role.upper()}`")
 st.sidebar.info(f"📍 Ouagadougou : {now_bf:%d/%m/%Y – %H:%M}")
+
+if est_admin and not CONFIG["API_TOKEN"]:
+    st.sidebar.warning("🔓 SheetDB n'est pas protégé par un jeton : toute personne connaissant l'adresse de l'API "
+                       "peut lire les fiches clients. Ajoutez SHEETDB_TOKEN dans les Secrets.")
+if est_admin and compte_session.get("super") and lister_utilisateurs().empty:
+    st.sidebar.info("👥 Créez un compte pour chaque employé dans ⚙️ ADMINISTRATION › Utilisateurs.")
 
 _nb_att = nb_en_attente()
 if _nb_att > 0:
@@ -1234,6 +1714,8 @@ if _nb_att > 0:
         st.toast("Synchronisation terminée." if reste == 0 else f"Toujours hors ligne ({reste} en attente).",
                  icon="✅" if reste == 0 else "⚠️")
         st.rerun()
+if est_admin and nb_rejets() > 0:
+    st.sidebar.error(f"❗ {nb_rejets()} écriture(s) refusée(s) par SheetDB : voir ⚙️ ADMINISTRATION.")
 
 pages_visibles = PAGES if est_admin else [p for p in PAGES if p not in ("⚙️ ADMINISTRATION", "📈 RAPPORT PDF")]
 if st.session_state.page_active not in pages_visibles:
@@ -1247,16 +1729,14 @@ def sync_menu():
 st.sidebar.radio("Navigation", pages_visibles, index=pages_visibles.index(st.session_state.page_active),
                  key="_menu_radio", on_change=sync_menu)
 
+st.sidebar.toggle("🔕 Couper le son des alertes", key="alarme_muette")
+
+if not compte_session.get("super"):
+    with st.sidebar.popover("🔑 Mon mot de passe", use_container_width=True):
+        formulaire_changement_mdp("sidebar")
+
 if st.sidebar.button("Se déconnecter 🚪", use_container_width=True):
-    for nom_cookie_a_suppr, k in (("auth_role", "del_role"), ("auth_user_name", "del_name")):
-        try:
-            cookie_manager.delete(nom_cookie_a_suppr, key=k)
-        except Exception:
-            pass
-    st.session_state.auth, st.session_state.role, st.session_state.user_name = False, None, ""
-    st.session_state.page_active = PAGES[0]
-    time_mod.sleep(0.5)
-    st.rerun()
+    deconnecter()
 
 # ---------- Bandeau : dernière occupation (moins de 24 h) ----------
 _notifs = _lire_json(NOTIFICATION_OCCUPATION_FILE)
@@ -1271,41 +1751,63 @@ if _notifs:
                 f"(client : **{n0['client']}**, du {n0['de']} au {n0['ds']}).")
 
 # ---------- Alerte check-out (à partir de 10h55) ----------
-user_curr = st.session_state.user_name.strip().lower()
-alertes = []
-for app_name, info in occupes.items():
-    bientot = info["retard"] or (info["depart_aujourdhui"] and now_bf.time() >= time(10, 55))
-    emp = info["employe_nom"].strip().lower()
-    concerne = est_admin or not emp or emp == user_curr or user_curr in emp or emp in user_curr
-    if bientot and concerne:
-        alertes.append((app_name, info))
+alertes = calculer_alertes(occupes)
+for app_name, info in alertes:
+    st.error(f"🔔 **CHECK-OUT** : le séjour de **{info['client']}** ({app_name}) expire le **{info['fin']}**. "
+             "Mettez fin au séjour ou prolongez-le.")
 
-if alertes:
-    for app_name, info in alertes:
-        st.error(f"🔔 **CHECK-OUT** : le séjour de **{info['client']}** ({app_name}) expire le **{info['fin']}**. "
-                 "Mettez fin au séjour ou prolongez-le.")
-    st.components.v1.html("""
+
+def signature_etat(bl: dict, occ: dict, al: list) -> str:
+    """Résumé de l'état des appartements : s'il change, l'écran doit être rafraîchi."""
+    parties = [f"M:{a}" for a in sorted(bl)]
+    parties += [f"O:{a}:{i['id_sej']}:{i['retard']}:{i['depart_aujourdhui']}:{i['paiement']}" for a, i in sorted(occ.items())]
+    parties += [f"A:{a}" for a, _ in al]
+    return "|".join(parties)
+
+
+def jouer_alarme(jeton: str):
+    """Bips sonores. Le jeton change chaque minute : le navigateur rejoue alors le son."""
+    st.components.v1.html(f"""
+    <!-- {jeton} -->
     <script>
-    (function () {
-        try {
+    (function () {{
+        try {{
             var ctx = new (window.AudioContext || window.webkitAudioContext)();
-            var bip = function (delai, freq) {
-                setTimeout(function () {
-                    if (ctx.state === 'suspended') { ctx.resume(); }
+            var bip = function (delai, freq) {{
+                setTimeout(function () {{
+                    if (ctx.state === 'suspended') {{ ctx.resume(); }}
                     var o = ctx.createOscillator(), g = ctx.createGain();
                     o.type = 'sine'; o.frequency.setValueAtTime(freq, ctx.currentTime);
                     g.gain.setValueAtTime(0.5, ctx.currentTime);
                     g.gain.exponentialRampToValueAtTime(0.01, ctx.currentTime + 0.5);
                     o.connect(g); g.connect(ctx.destination); o.start(); o.stop(ctx.currentTime + 0.5);
-                }, delai);
-            };
-            [0, 1500, 3000, 4500, 6000, 7500, 9000].forEach(function (d) { bip(d, 880); bip(d + 250, 1174.66); });
-        } catch (e) { console.log("Erreur audio :", e); }
-        // Recharge la PAGE (et pas seulement ce cadre invisible) chaque minute pour rejouer l'alerte
-        setTimeout(function () { try { window.parent.location.reload(); } catch (e) { window.location.reload(); } }, 60000);
-    })();
+                }}, delai);
+            }};
+            [0, 1500, 3000, 4500, 6000].forEach(function (d) {{ bip(d, 880); bip(d + 250, 1174.66); }});
+        }} catch (e) {{ console.log("Erreur audio :", e); }}
+    }})();
     </script>
     """, height=0)
+
+
+st.session_state.sig_etat = signature_etat(bloques, occupes, alertes)
+_fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment")
+
+
+@_fragment(run_every=60)
+def veille_automatique():
+    """Toutes les 60 s, sans recharger la page (les formulaires en cours de saisie ne sont plus effacés) :
+    - si l'état a changé (nouveau client enregistré par un collègue, 10h55 atteint, check-out…), l'écran se met à jour ;
+    - tant qu'une alerte est active, le son est rejoué chaque minute (sauf si « Couper le son » est activé)."""
+    bl, occ, _ = obtenir_etats()
+    al = calculer_alertes(occ)
+    if signature_etat(bl, occ, al) != st.session_state.get("sig_etat"):
+        st.rerun()
+    if al and not st.session_state.get("alarme_muette"):
+        jouer_alarme(maintenant().strftime("%Y%m%d%H%M"))
+
+
+veille_automatique()
 
 
 # =====================================================================
@@ -1386,6 +1888,13 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                 st.session_state.editing_search_id = None
                 st.rerun()
 
+    if a_venir:
+        with st.expander(f"📅 Réservations à venir ({len(a_venir)})", expanded=False):
+            st.dataframe(pd.DataFrame([{
+                "Appartement": r["appart"], "Client": r["client"], "Arrivée": f"{r['debut']:%d/%m/%Y}",
+                "Départ": f"{r['fin']:%d/%m/%Y}", "Paiement": r["paiement"]} for r in a_venir]),
+                use_container_width=True, hide_index=True)
+
     selected_app = st.session_state.selected_app
     st.markdown(f"### ⚙️ Contrôle : **{selected_app}**")
 
@@ -1416,17 +1925,18 @@ if st.session_state.page_active == "🏠 Tableau de bord":
             st.warning("⏰ **Départ prévu aujourd'hui à 11h00** : vérifiez le départ ou la prolongation.")
 
         c_info, c_actions = st.columns([1.5, 1])
+        md = lambda v: str(v).replace("|", "/")  # un « | » dans un nom casserait le tableau
         with c_info:
             st.markdown(f"""
 | | |
 |:--|:--|
-| **Client** | {info['client']} |
-| **Téléphone** | {info['tel']} |
+| **Client** | {md(info['client'])} |
+| **Téléphone** | {md(info['tel'])} |
 | **Entrée** | {info['debut']} |
 | **Libération prévue** | {info['fin']} |
 | **Montant total** | {fmt_f(info['montant'])} |
 | **Paiement** | {'🟢 Payé' if paye else '🔴 Non payé'} ({info['mode_paiement']}) |
-| **Employé** | {info['employe_nom'] or '—'} |
+| **Employé** | {md(info['employe_nom']) or '—'} |
 """)
             if st.checkbox("✏️ Modifier / prolonger ce séjour", key=f"chk_edit_{selected_app}"):
                 df_sejours = charger("sejours")
@@ -1442,7 +1952,7 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                                         index=MODES_PAIEMENT.index(info["mode_paiement"]) if info["mode_paiement"] in MODES_PAIEMENT else 0,
                                         key=f"mode_enc_{selected_app}")
                 if st.button("Valider le paiement 💸", key=f"pay_{selected_app}", use_container_width=True, type="primary"):
-                    patch_sejour(info["id_sej"], {"Paiement": "Payé", "Mode_Paiement": mode_enc})
+                    patch_sejour(info["id_sej"], {"Paiement": "Payé", "Mode_Paiement": mode_enc}, action="Paiement validé")
                     st.success("✅ Paiement validé !")
                     pause_et_relancer()
 
@@ -1477,7 +1987,12 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                 st.caption("⚠️ Séjour non payé : validez le paiement avant le check-out si le client a réglé.")
             if st.button("🏁 Mettre fin au séjour (check-out)", key=f"fin_{selected_app}",
                          use_container_width=True, disabled=not confirmer):
-                patch_sejour(info["id_sej"], {"Statut": "Terminé", "Date_Sortie": str(aujourdhui())})
+                # Départ anticipé : on raccourcit le séjour. Départ en retard : on garde la date prévue
+                # (sinon le reçu affichait des nuits en plus au même montant). Jamais avant la date d'entrée.
+                d_sortie_finale = min(aujourdhui(), info["_d_sor"])
+                if info["_d_ent"]:
+                    d_sortie_finale = max(d_sortie_finale, info["_d_ent"])
+                patch_sejour(info["id_sej"], {"Statut": "Terminé", "Date_Sortie": str(d_sortie_finale)}, action="Check-out")
                 st.success(f"Séjour terminé pour {selected_app}.")
                 pause_et_relancer()
 
@@ -1596,6 +2111,17 @@ elif st.session_state.page_active == "🗂️ Historique des Séjours":
                 if formulaire_edition_sejour(selected_row, "hist"):
                     pause_et_relancer()
 
+            if est_admin:
+                with st.expander("📜 Historique des modifications de ce séjour", expanded=False):
+                    df_j = charger("journal")
+                    if not df_j.empty and "Ligne" in df_j.columns:
+                        df_j = df_j[(df_j["Ligne"].astype(str) == selected_id) & (df_j["Onglet"].astype(str) == "sejours")]
+                    if df_j.empty:
+                        st.caption("Aucune modification enregistrée (le journal existe depuis cette version).")
+                    else:
+                        st.dataframe(df_j.sort_values("Date", ascending=False)[["Date", "Utilisateur", "Action", "Details"]],
+                                     use_container_width=True, hide_index=True)
+
 
 # =====================================================================
 # 4. DÉPENSES & MAINTENANCE
@@ -1655,97 +2181,280 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
         st.error("⛔ Zone réservée à la Direction.")
     else:
         st.header("⚙️ Centre de contrôle")
-        onglet = st.selectbox("Table", ["sejours", "depenses", "maintenance", "cumul_ca_corrections"])
-        df = charger(onglet)
-        if df.empty:
-            st.info(f"La table « {onglet} » est vide.")
-        else:
-            st.dataframe(df, use_container_width=True, hide_index=True)
-            st.download_button("📥 Exporter cette table (CSV)", data=df.to_csv(index=False, encoding="utf-8-sig"),
-                               file_name=f"{onglet}_{now_bf:%Y%m%d}.csv", mime="text/csv")
-            id_col = {"maintenance": "Appartement", "cumul_ca_corrections": "Mois"}.get(onglet, "id")
-            if id_col not in df.columns:
-                st.warning(f"Colonne « {id_col} » introuvable dans cette table.")
+        if nb_rejets() > 0:
+            with st.expander(f"❗ Écritures refusées par SheetDB ({nb_rejets()})", expanded=True):
+                st.caption("Ces modifications sont enregistrées en local mais SheetDB les a refusées "
+                           "(colonne manquante dans la feuille, ligne introuvable…). Corrigez la feuille Google puis "
+                           "renvoyez-les, ou supprimez-les de cette liste.")
+                conn_r = sqlite3.connect(DB_PATH)
+                try:
+                    st.dataframe(pd.read_sql_query("SELECT qid, created, method, code, erreur, payload FROM sync_rejets ORDER BY qid", conn_r),
+                                 use_container_width=True, hide_index=True)
+                finally:
+                    conn_r.close()
+                r1, r2 = st.columns(2)
+                if r1.button("🔁 Remettre en file et renvoyer", use_container_width=True):
+                    conn_r = sqlite3.connect(DB_PATH)
+                    try:
+                        conn_r.execute("INSERT INTO sync_queue (method, url, payload, created) "
+                                       "SELECT method, url, payload, created FROM sync_rejets ORDER BY qid")
+                        conn_r.execute("DELETE FROM sync_rejets")
+                        conn_r.commit()
+                    finally:
+                        conn_r.close()
+                    rejouer_file_attente()
+                    pause_et_relancer(0.3)
+                if r2.button("🗑️ Vider la liste", use_container_width=True):
+                    conn_r = sqlite3.connect(DB_PATH)
+                    try:
+                        conn_r.execute("DELETE FROM sync_rejets")
+                        conn_r.commit()
+                    finally:
+                        conn_r.close()
+                    st.rerun()
+        tab_tables, tab_users, tab_tarifs, tab_journal = st.tabs(
+            ["🗃️ Tables", "👥 Utilisateurs", "💰 Tarifs", "📜 Journal des modifications"])
+
+        with tab_tables:
+            onglet = st.selectbox("Table", ["sejours", "depenses", "maintenance", "cumul_ca_corrections"])
+            df = charger(onglet)
+            if df.empty:
+                st.info(f"La table « {onglet} » est vide.")
             else:
-                # Libellé lisible pour choisir la ligne
-                def libelle_ligne(v):
-                    r = df[df[id_col].astype(str) == v].iloc[0]
-                    if onglet == "sejours":
-                        return f"{v} – {r.get('Client_Nom', '')} – {r.get('Appartement', '')} – {r.get('Date_Entree', '')}"
-                    if onglet == "depenses":
-                        return f"{v} – {r.get('Date', '')} – {r.get('Motif', '')} – {fmt_f(num(r.get('Montant')), ' F')}"
-                    return v
-
-                ids = df[id_col].astype(str).tolist()
-                sel = st.selectbox("Choisir la ligne", ids, format_func=libelle_ligne, key=f"sel_admin_{onglet}")
-                ligne_sel = df[df[id_col].astype(str) == sel].iloc[0]
-
-                tab_mod, tab_sup = st.tabs(["✏️ Modifier la ligne", "🗑️ Supprimer la ligne"])
-
-                with tab_mod:
-                    st.caption(f"Modifiez les champs voulus puis enregistrez. La ligne n'est pas supprimée. "
-                               f"L'identifiant ({id_col}) ne peut pas être changé.")
-                    CHAMPS_NUM = {"Montant", "Montant_Total", "Commission", "Cumul"}
-                    CHAMPS_DATE = {"Date", "Date_Entree", "Date_Sortie", "Date_Naissance"}
-                    CHOIX = {
-                        "Statut": ["En cours", "Terminé"] if onglet == "sejours" else ["Inaccessible", "Disponible (Fin de maintenance)"],
-                        "Paiement": ["Non Payé", "Payé"], "Mode_Paiement": MODES_PAIEMENT, "Piece_Type": PIECES,
-                        "Appartement": CONFIG["APPARTEMENTS"] + (["Général"] if onglet == "depenses" else []),
-                    }
-                    with st.form(f"admin_edit_{onglet}_{sel}"):
-                        nouvelles = {}
-                        champs = [c for c in df.columns if c != id_col]
-                        grille = st.columns(3)
-                        for i, col in enumerate(champs):
-                            actuel = ligne_sel.get(col, "")
-                            actuel = "" if actuel is None or (isinstance(actuel, float) and pd.isna(actuel)) else actuel
-                            with grille[i % 3]:
-                                if col in CHAMPS_NUM:
-                                    nouvelles[col] = st.number_input(col, value=float(num(actuel)), step=500.0, format="%.0f")
-                                elif col in CHAMPS_DATE and parse_date(actuel):
-                                    nouvelles[col] = str(st.date_input(col, value=parse_date(actuel), min_value=date(1920, 1, 1)))
-                                elif col in CHOIX and not (onglet == "maintenance" and col == "Appartement"):
-                                    options = list(CHOIX[col])
-                                    if str(actuel) and str(actuel) not in options:
-                                        options.insert(0, str(actuel))
-                                    nouvelles[col] = st.selectbox(col, options, index=options.index(str(actuel)) if str(actuel) in options else 0)
-                                elif col in ("Raison", "Motif", "Note"):
-                                    nouvelles[col] = st.text_area(col, value=str(actuel), height=80)
-                                else:
-                                    nouvelles[col] = st.text_input(col, value=str(actuel))
-                        maj_mois = False
-                        if onglet in ("sejours", "depenses"):
-                            maj_mois = st.checkbox("Recalculer automatiquement le mois (Mois) à partir de la date", value=True)
-                        enregistrer = st.form_submit_button("💾 ENREGISTRER LES MODIFICATIONS", type="primary", use_container_width=True)
-
-                    if enregistrer:
-                        if maj_mois:
-                            d_ref = parse_date(nouvelles.get("Date_Entree" if onglet == "sejours" else "Date"))
-                            if d_ref:
-                                nouvelles["Mois"] = d_ref.strftime("%m-%Y")
+                st.dataframe(df, use_container_width=True, hide_index=True)
+                st.download_button("📥 Exporter cette table (CSV)", data=df.to_csv(index=False, encoding="utf-8-sig"),
+                                   file_name=f"{onglet}_{now_bf:%Y%m%d}.csv", mime="text/csv")
+                id_col = {"maintenance": "Appartement", "cumul_ca_corrections": "Mois"}.get(onglet, "id")
+                if id_col not in df.columns:
+                    st.warning(f"Colonne « {id_col} » introuvable dans cette table.")
+                else:
+                    # Libellé lisible pour choisir la ligne
+                    def libelle_ligne(v):
+                        r = df[df[id_col].astype(str) == v].iloc[0]
                         if onglet == "sejours":
-                            d_e, d_s = parse_date(nouvelles.get("Date_Entree")), parse_date(nouvelles.get("Date_Sortie"))
-                            if d_e and d_s and d_s <= d_e:
-                                st.error("⛔ La date de sortie doit être après la date d'entrée.")
-                                st.stop()
-                        # On n'envoie que les champs réellement modifiés
-                        changes = {k: v for k, v in nouvelles.items()
-                                   if str(v) != str(ligne_sel.get(k, "")) and not (k in CHAMPS_NUM and num(v) == num(ligne_sel.get(k)))}
-                        changes = {k: (int(v) if k in CHAMPS_NUM and float(v).is_integer() else v) for k, v in changes.items()}
-                        if not changes:
-                            st.info("Aucune modification détectée.")
-                        elif patch_ligne(onglet, id_col, sel, changes):
-                            st.success(f"✅ Ligne modifiée : {', '.join(changes)}")
-                            pause_et_relancer(1.2)
+                            return f"{v} – {r.get('Client_Nom', '')} – {r.get('Appartement', '')} – {r.get('Date_Entree', '')}"
+                        if onglet == "depenses":
+                            return f"{v} – {r.get('Date', '')} – {r.get('Motif', '')} – {fmt_f(num(r.get('Montant')), ' F')}"
+                        return v
 
-                with tab_sup:
-                    st.warning(f"Suppression définitive de : **{libelle_ligne(sel)}**")
-                    ok = st.checkbox("Je confirme la suppression définitive", key=f"conf_sup_{onglet}_{sel}")
-                    if st.button("SUPPRIMER 🗑️", type="primary", disabled=not ok):
-                        if supprimer_ligne(onglet, id_col, sel):
-                            st.toast("Ligne supprimée.", icon="✅")
-                            st.cache_data.clear()
-                            st.rerun()
+                    ids = df[id_col].astype(str).tolist()
+                    sel = st.selectbox("Choisir la ligne", ids, format_func=libelle_ligne, key=f"sel_admin_{onglet}")
+                    ligne_sel = df[df[id_col].astype(str) == sel].iloc[0]
+
+                    tab_mod, tab_sup = st.tabs(["✏️ Modifier la ligne", "🗑️ Supprimer la ligne"])
+
+                    with tab_mod:
+                        st.caption(f"Modifiez les champs voulus puis enregistrez. La ligne n'est pas supprimée. "
+                                   f"L'identifiant ({id_col}) ne peut pas être changé.")
+                        CHAMPS_NUM = {"Montant", "Montant_Total", "Commission", "Cumul"}
+                        CHAMPS_DATE = {"Date", "Date_Entree", "Date_Sortie", "Date_Naissance"}
+                        CHOIX = {
+                            "Statut": ["En cours", "Terminé"] if onglet == "sejours" else ["Inaccessible", "Disponible (Fin de maintenance)"],
+                            "Paiement": ["Non Payé", "Payé"], "Mode_Paiement": MODES_PAIEMENT, "Piece_Type": PIECES,
+                            "Appartement": CONFIG["APPARTEMENTS"] + (["Général"] if onglet == "depenses" else []),
+                        }
+                        with st.form(f"admin_edit_{onglet}_{sel}"):
+                            nouvelles = {}
+                            champs = [c for c in df.columns if c != id_col]
+                            grille = st.columns(3)
+                            for i, col in enumerate(champs):
+                                actuel = ligne_sel.get(col, "")
+                                actuel = "" if actuel is None or (isinstance(actuel, float) and pd.isna(actuel)) else actuel
+                                with grille[i % 3]:
+                                    if col in CHAMPS_NUM:
+                                        nouvelles[col] = st.number_input(col, value=float(num(actuel)), step=500.0, format="%.0f")
+                                    elif col in CHAMPS_DATE and parse_date(actuel):
+                                        nouvelles[col] = str(st.date_input(col, value=parse_date(actuel), min_value=date(1920, 1, 1)))
+                                    elif col in CHOIX and not (onglet == "maintenance" and col == "Appartement"):
+                                        options = list(CHOIX[col])
+                                        if str(actuel) and str(actuel) not in options:
+                                            options.insert(0, str(actuel))
+                                        nouvelles[col] = st.selectbox(col, options, index=options.index(str(actuel)) if str(actuel) in options else 0)
+                                    elif col in ("Raison", "Motif", "Note"):
+                                        nouvelles[col] = st.text_area(col, value=str(actuel), height=80)
+                                    else:
+                                        nouvelles[col] = st.text_input(col, value=str(actuel))
+                            maj_mois = False
+                            if onglet in ("sejours", "depenses"):
+                                maj_mois = st.checkbox("Recalculer automatiquement le mois (Mois) à partir de la date", value=True)
+                            enregistrer = st.form_submit_button("💾 ENREGISTRER LES MODIFICATIONS", type="primary", use_container_width=True)
+
+                        if enregistrer:
+                            if maj_mois:
+                                d_ref = parse_date(nouvelles.get("Date_Entree" if onglet == "sejours" else "Date"))
+                                if d_ref:
+                                    nouvelles["Mois"] = d_ref.strftime("%m-%Y")
+                            dates_ok = True
+                            if onglet == "sejours":
+                                d_e, d_s = parse_date(nouvelles.get("Date_Entree")), parse_date(nouvelles.get("Date_Sortie"))
+                                if d_e and d_s and d_s <= d_e:
+                                    st.error("⛔ La date de sortie doit être après la date d'entrée.")
+                                    dates_ok = False
+                            # On n'envoie que les champs réellement modifiés
+                            changes = {k: v for k, v in nouvelles.items()
+                                       if str(v) != str(ligne_sel.get(k, "")) and not (k in CHAMPS_NUM and num(v) == num(ligne_sel.get(k)))}
+                            changes = {k: (int(v) if k in CHAMPS_NUM and float(v).is_integer() else v) for k, v in changes.items()}
+                            if not dates_ok:
+                                pass
+                            elif not changes:
+                                st.info("Aucune modification détectée.")
+                            elif patch_ligne(onglet, id_col, sel, changes):
+                                st.success(f"✅ Ligne modifiée : {', '.join(changes)}")
+                                pause_et_relancer(1.2)
+
+                    with tab_sup:
+                        st.warning(f"Suppression définitive de : **{libelle_ligne(sel)}**")
+                        ok = st.checkbox("Je confirme la suppression définitive", key=f"conf_sup_{onglet}_{sel}")
+                        if st.button("SUPPRIMER 🗑️", type="primary", disabled=not ok):
+                            if supprimer_ligne(onglet, id_col, sel):
+                                st.toast("Ligne supprimée.", icon="✅")
+                                st.cache_data.clear()
+                                st.rerun()
+
+        # ---------------- UTILISATEURS ----------------
+        with tab_users:
+            st.caption("Un compte par personne : chaque action est enregistrée au nom de celui qui l'a faite. "
+                       "Le compte « admin » (mot de passe dans les Secrets) reste le compte de secours de la Direction.")
+            df_u = lister_utilisateurs()
+            if df_u.empty:
+                st.info("Aucun compte employé pour l'instant. Créez-en un ci-dessous.")
+            else:
+                st.dataframe(df_u[[c for c in ["login", "nom", "role", "actif", "a_changer", "cree_le"] if c in df_u.columns]]
+                             .rename(columns={"login": "Identifiant", "nom": "Nom", "role": "Rôle", "actif": "Actif",
+                                              "a_changer": "Mot de passe provisoire", "cree_le": "Créé le"}),
+                             use_container_width=True, hide_index=True)
+
+            u1, u2 = st.columns(2)
+            with u1:
+                st.markdown("##### ➕ Nouveau compte")
+                with st.form("form_nouvel_utilisateur", clear_on_submit=True):
+                    n_login = st.text_input("Identifiant *", placeholder="ex : awa.ouedraogo",
+                                            help="Lettres minuscules, chiffres, point, tiret. Sans espace ni accent.")
+                    n_nom = st.text_input("Nom & prénom *")
+                    n_role = st.selectbox("Rôle", ["employe", "admin"],
+                                          format_func=lambda r: "Employé(e)" if r == "employe" else "Direction (admin)")
+                    mdp_propose = f"Paradiso-{secrets_mod.randbelow(9000) + 1000}"
+                    n_mdp = st.text_input("Mot de passe provisoire *", value=mdp_propose,
+                                          help="À donner à l'employé : il devra le changer à sa première connexion.")
+                    creer = st.form_submit_button("Créer le compte", type="primary", use_container_width=True)
+                if creer:
+                    n_login = n_login.strip().lower()
+                    erreur = mdp_valide(n_mdp)
+                    if not re.fullmatch(r"[a-z0-9._-]{3,30}", n_login):
+                        st.error("Identifiant invalide (3 à 30 caractères : a-z, 0-9, point, tiret).")
+                    elif trouver_compte(n_login):
+                        st.error("Cet identifiant existe déjà.")
+                    elif not n_nom.strip():
+                        st.error("Indiquez le nom de la personne.")
+                    elif erreur:
+                        st.error(erreur)
+                    elif sauver({"login": n_login, "nom": n_nom.strip(), "role": n_role, "mdp_hash": hacher_mdp(n_mdp),
+                                 "actif": "Oui", "a_changer": "Oui", "cree_le": maintenant().strftime("%d/%m/%Y %H:%M")},
+                                "utilisateurs", action="Compte créé"):
+                        st.success(f"✅ Compte « {n_login} » créé. Mot de passe provisoire : **{n_mdp}**")
+                        st.cache_data.clear()
+
+            with u2:
+                st.markdown("##### ✏️ Modifier un compte")
+                if df_u.empty:
+                    st.caption("—")
+                else:
+                    logins = df_u["login"].astype(str).tolist()
+                    sel_u = st.selectbox("Compte", logins, key="sel_user",
+                                         format_func=lambda l: f"{l} – {df_u[df_u['login'].astype(str) == l].iloc[0].get('nom', '')}")
+                    cu = trouver_compte(sel_u)
+                    est_moi = sel_u == st.session_state.login
+                    with st.form(f"form_modif_user_{sel_u}"):
+                        m_nom = st.text_input("Nom & prénom", value=cu["nom"])
+                        m_role = st.selectbox("Rôle", ["employe", "admin"], index=1 if cu["role"] == "admin" else 0,
+                                              format_func=lambda r: "Employé(e)" if r == "employe" else "Direction (admin)",
+                                              disabled=est_moi)
+                        m_actif = st.toggle("Compte actif", value=cu["actif"], disabled=est_moi,
+                                            help="Un compte désactivé est déconnecté immédiatement, sur tous ses appareils.")
+                        maj_u = st.form_submit_button("💾 Enregistrer", use_container_width=True)
+                    if maj_u:
+                        modifs = {"nom": m_nom.strip() or cu["nom"]}
+                        if not est_moi:
+                            modifs.update({"role": m_role, "actif": "Oui" if m_actif else "Non"})
+                        patch_ligne("utilisateurs", "login", sel_u, modifs, action="Compte modifié")
+                        st.success("✅ Compte mis à jour.")
+                        pause_et_relancer(0.5)
+
+                    with st.expander("🔑 Réinitialiser le mot de passe"):
+                        nouveau_prov = st.text_input("Nouveau mot de passe provisoire",
+                                                     value=f"Paradiso-{secrets_mod.randbelow(9000) + 1000}", key=f"reset_{sel_u}")
+                        if st.button("Réinitialiser", key=f"btn_reset_{sel_u}", use_container_width=True):
+                            erreur = mdp_valide(nouveau_prov)
+                            if erreur:
+                                st.error(erreur)
+                            elif changer_mdp(sel_u, nouveau_prov, a_changer=True, action="Mot de passe réinitialisé"):
+                                st.success(f"✅ Nouveau mot de passe provisoire : **{nouveau_prov}** "
+                                           "(l'employé est déconnecté et devra le changer).")
+                                st.cache_data.clear()
+
+        # ---------------- TARIFS ----------------
+        with tab_tarifs:
+            params = parametres()
+            st.caption("Ces tarifs s'appliquent aux **nouveaux** séjours. Les séjours déjà enregistrés gardent leur montant.")
+            with st.form("form_tarifs"):
+                t_general = st.number_input("Tarif général par nuit (F CFA)", min_value=0, step=500,
+                                            value=int(prix_nuitee(None, params)))
+                st.markdown("**Tarif propre à un appartement** (0 = utiliser le tarif général)")
+                cols_t = st.columns(len(CONFIG["APPARTEMENTS"]))
+                t_apparts = {}
+                for i, a in enumerate(CONFIG["APPARTEMENTS"]):
+                    t_apparts[a] = cols_t[i].number_input(a, min_value=0, step=500,
+                                                          value=int(num(params.get(f"PRIX_NUITEE:{a}"), 0)))
+                t_comm = st.number_input("Commission des démarcheurs (%)", min_value=0.0, max_value=100.0, step=0.5,
+                                         value=float(taux_commission(params) * 100))
+                enreg_t = st.form_submit_button("💾 Enregistrer les tarifs", type="primary", use_container_width=True)
+            if enreg_t:
+                if t_general <= 0:
+                    st.error("Le tarif général doit être supérieur à 0.")
+                else:
+                    a_ecrire = {"PRIX_NUITEE": str(int(t_general)), "TAUX_COMMISSION_PCT": f"{t_comm:g}"}
+                    a_ecrire.update({f"PRIX_NUITEE:{a}": (str(int(v)) if v > 0 else "") for a, v in t_apparts.items()})
+                    nb = 0
+                    for cle_p, val_p in a_ecrire.items():
+                        if _differe(params.get(cle_p, ""), val_p):
+                            enregistrer_parametre(cle_p, val_p)
+                            nb += 1
+                    st.cache_data.clear()
+                    st.success(f"✅ {nb} réglage(s) mis à jour." if nb else "Aucun changement.")
+            st.markdown("##### Tarifs appliqués actuellement")
+            st.dataframe(pd.DataFrame([{"Appartement": a, "Prix / nuit": fmt_f(prix_nuitee(a, params), " F"),
+                                        "Origine": "propre" if num(params.get(f"PRIX_NUITEE:{a}"), 0) > 0 else "tarif général"}
+                                       for a in CONFIG["APPARTEMENTS"]]), use_container_width=True, hide_index=True)
+
+        # ---------------- JOURNAL ----------------
+        with tab_journal:
+            df_j = charger("journal")
+            if df_j.empty or "Date" not in df_j.columns:
+                st.info("Le journal est vide pour l'instant.")
+            else:
+                df_j = df_j.sort_values("Date", ascending=False)
+                j1, j2, j3, j4 = st.columns([1.2, 1.2, 1, 1.6])
+                f_user = j1.selectbox("Utilisateur", ["Tous"] + sorted(df_j["Utilisateur"].dropna().astype(str).unique()))
+                f_action = j2.selectbox("Action", ["Toutes"] + sorted(df_j["Action"].dropna().astype(str).unique()))
+                f_periode = j3.selectbox("Période", ["7 derniers jours", "30 derniers jours", "Tout"])
+                f_texte = j4.text_input("🔍 Rechercher (client, montant, id…)")
+                vue = df_j
+                if f_user != "Tous":
+                    vue = vue[vue["Utilisateur"].astype(str) == f_user]
+                if f_action != "Toutes":
+                    vue = vue[vue["Action"].astype(str) == f_action]
+                if f_periode != "Tout":
+                    jours = 7 if f_periode.startswith("7") else 30
+                    vue = vue[vue["Date"].astype(str) >= f"{aujourdhui() - timedelta(days=jours)}"]
+                if f_texte.strip():
+                    q = f_texte.strip().lower()
+                    vue = vue[(vue["Details"].astype(str) + " " + vue["Ligne"].astype(str)).str.lower().str.contains(q, regex=False)]
+                st.caption(f"{len(vue)} entrée(s)")
+                st.dataframe(vue[[c for c in ["Date", "Utilisateur", "Action", "Onglet", "Ligne", "Details"] if c in vue.columns]],
+                             use_container_width=True, hide_index=True,
+                             column_config={"Details": st.column_config.TextColumn("Détails (avant → après)", width="large")})
+                st.download_button("📥 Exporter le journal (CSV)", data=vue.to_csv(index=False, encoding="utf-8-sig"),
+                                   file_name=f"journal_{now_bf:%Y%m%d}.csv", mime="text/csv")
 
 
 # =====================================================================
@@ -1923,7 +2632,8 @@ elif st.session_state.page_active == "💬 Messagerie Interne":
                         st.audio(msg["content"])
                     else:
                         st.caption("_(fichier indisponible)_")
-                peut_supprimer = est_admin or (auteur and auteur == st.session_state.user_name)
+                # Lié au compte (et non plus au nom affiché, que n'importe qui pouvait recopier)
+                peut_supprimer = est_admin or (msg.get("login") and msg.get("login") == st.session_state.login)
                 if peut_supprimer and c_del.button("🗑️", key=f"del_{msg.get('id')}", help="Supprimer ce message"):
                     delete_chat_message(msg.get("id"))
                     st.rerun()
