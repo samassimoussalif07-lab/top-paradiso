@@ -94,6 +94,15 @@ COOKIE_JOURS = 30
 MODES_PAIEMENT = ["Espèces", "Orange Money", "Moov Money", "Wave"]
 PIECES = ["CNI", "Passeport", "Permis", "Carte Séjour"]
 
+# Cycle de vie d'un séjour :
+#   Réservé  -> (la veille : « toujours d'actualité ? ») -> Confirmé -> (arrivée) En cours -> Terminé
+#   Réservé / Confirmé -> Annulé (l'appartement redevient libre)
+STATUTS_RESA = ("Réservé", "Confirmé")
+STATUTS_ACTIFS = ("En cours",) + STATUTS_RESA          # bloquent l'appartement pour leurs dates
+STATUTS_HORS_CA = ("Réservé", "Confirmé", "Annulé")    # ne comptent pas dans le chiffre d'affaires
+STATUTS_SEJOUR = ["En cours", "Réservé", "Confirmé", "Terminé", "Annulé"]
+DECONNEXION_AUTO_DEFAUT = 60  # minutes d'inactivité avant déconnexion (réglable dans ADMINISTRATION)
+
 MOIS_FR = {
     "01": "JANVIER", "02": "FEVRIER", "03": "MARS", "04": "AVRIL",
     "05": "MAI", "06": "JUIN", "07": "JUILLET", "08": "AOUT",
@@ -154,6 +163,17 @@ def parse_date(valeur, defaut=None):
         return datetime.strptime(str(valeur).strip()[:10], "%Y-%m-%d").date()
     except Exception:
         return defaut
+
+
+def statut_effectif(row) -> str:
+    """Statut réel d'un séjour. Les anciennes fiches « En cours » dont l'arrivée est future
+    (avant cette version) sont traitées comme des réservations."""
+    statut = str(row.get("Statut", "") or "").strip()
+    if statut == "En cours":
+        d_ent = parse_date(row.get("Date_Entree"))
+        if d_ent and d_ent > aujourdhui():
+            return "Réservé"
+    return statut
 
 
 def est_paye(valeur) -> bool:
@@ -765,6 +785,8 @@ def details_mois(df_s: pd.DataFrame, m_num: int, year: int) -> dict:
         return res
     code = f"{m_num:02d}-{year}"
     for _, row in df_s.iterrows():
+        if statut_effectif(row) in STATUTS_HORS_CA:
+            continue  # une réservation ne compte qu'à partir de l'arrivée du client (check-in)
         d_ent, d_sor = parse_date(row.get("Date_Entree")), parse_date(row.get("Date_Sortie"))
         montant_total, comm_totale = num(row.get("Montant_Total")), num(row.get("Commission"))
         if d_ent and d_sor:
@@ -802,6 +824,8 @@ def lister_mois(df_s: pd.DataFrame, df_d: pd.DataFrame) -> list:
         mois_set.update(str(m) for m in df_d["Mois"].dropna().unique())
     if df_s is not None and not df_s.empty:
         for _, row in df_s.iterrows():
+            if statut_effectif(row) in STATUTS_HORS_CA:
+                continue
             d_ent, d_sor = parse_date(row.get("Date_Entree")), parse_date(row.get("Date_Sortie"))
             if d_ent and d_sor:
                 curr = min(d_ent + timedelta(days=1), d_sor)
@@ -937,18 +961,20 @@ def nouveau_message(type_msg: str, contenu: str, sender: str = None) -> dict:
     }
 
 
-def notifier_nouvelle_occupation(appart: str, client: str, employe: str, de: str, ds: str):
+def notifier_nouvelle_occupation(appart: str, client: str, employe: str, de: str, ds: str, reservation: bool = False):
     emp_str = employe.strip() if employe and employe.strip() else "Employé(e)"
-    save_chat_message(nouveau_message(
-        "text",
-        f"📢 **NOTIFICATION DE SÉJOUR** : l'appartement **{appart}** a été marqué **OCCUPÉ** par **{emp_str}** "
-        f"(Client : **{client}**, du {de} au {ds}).",
-        sender="System"))
+    if reservation:
+        texte = (f"📅 **NOUVELLE RÉSERVATION** : **{appart}** est réservé par **{emp_str}** pour **{client}**, "
+                 f"du {de} au {ds}. Il sera occupé à ces dates.")
+    else:
+        texte = (f"📢 **NOTIFICATION DE SÉJOUR** : l'appartement **{appart}** a été marqué **OCCUPÉ** par **{emp_str}** "
+                 f"(Client : **{client}**, du {de} au {ds}).")
+    save_chat_message(nouveau_message("text", texte, sender="System"))
     with verrou_fichiers():
         notifs = _lire_json(NOTIFICATION_OCCUPATION_FILE)
         notifs.insert(0, {
             "id": uuid.uuid4().hex, "appart": appart, "client": client, "employe": emp_str,
-            "de": de, "ds": ds, "timestamp": maintenant().strftime("%d/%m/%Y %H:%M"),
+            "de": de, "ds": ds, "type": "reservation" if reservation else "occupation", "timestamp": maintenant().strftime("%d/%m/%Y %H:%M"),
         })
         _ecrire_json(NOTIFICATION_OCCUPATION_FILE, notifs[:10])
 
@@ -958,8 +984,8 @@ def notifier_nouvelle_occupation(appart: str, client: str, employe: str, de: str
 # =====================================================================
 def obtenir_etats() -> tuple:
     """Retourne (bloques, occupes, a_venir).
-    - occupes : séjours « En cours » déjà commencés (date d'entrée <= aujourd'hui)
-    - a_venir : réservations « En cours » qui commencent plus tard (l'appartement reste libre d'ici là)"""
+    - occupes : séjours « En cours » (client arrivé)
+    - a_venir : réservations (Réservé / Confirmé), y compris celles dont le client est attendu aujourd'hui"""
     df_s = charger("sejours")
     df_m = charger("maintenance")
     now = maintenant()
@@ -971,14 +997,26 @@ def obtenir_etats() -> tuple:
                 bloques[str(row.get("Appartement"))] = str(row.get("Raison", "") or "Maintenance technique")
 
     if not df_s.empty and "Statut" in df_s.columns:
-        for _, row in df_s[df_s["Statut"] == "En cours"].iterrows():
+        for _, row in df_s.iterrows():
+            statut = statut_effectif(row)
+            if statut not in STATUTS_ACTIFS:
+                continue
             d_sor, d_ent = parse_date(row.get("Date_Sortie")), parse_date(row.get("Date_Entree"))
             if not d_sor:
                 continue
             app = str(row.get("Appartement"))
-            if d_ent and d_ent > now.date():
-                a_venir.append({"appart": app, "client": str(row.get("Client_Nom", "")), "debut": d_ent, "fin": d_sor,
-                                "paiement": str(row.get("Paiement", "Non Payé"))})
+            if statut in STATUTS_RESA:
+                debut = d_ent or now.date()
+                a_venir.append({
+                    "id_sej": str(row.get("id", "")), "appart": app, "client": str(row.get("Client_Nom", "")),
+                    "tel": str(row.get("Tel_Client", "")), "debut": debut, "fin": d_sor, "statut": statut,
+                    "paiement": str(row.get("Paiement", "Non Payé")), "employe": str(row.get("Employe_Nom", "")),
+                    "montant": num(row.get("Montant_Total")),
+                    # La veille de l'arrivée (et ensuite), on demande si la réservation tient toujours
+                    "a_confirmer": statut == "Réservé" and now.date() >= debut - timedelta(days=1),
+                    "arrivee_due": debut <= now.date(),
+                    "en_retard": debut < now.date(),
+                })
                 continue
             # Deux séjours « En cours » sur le même appartement (check-out oublié) :
             # on affiche celui qui se termine le plus tôt, pour que le retard soit visible.
@@ -1021,11 +1059,13 @@ def calculer_alertes(occupes: dict) -> list:
 
 
 def conflit_reservation(app: str, d_ent: date, d_sor: date, exclure_id: str = None):
-    """Retourne le séjour « En cours » qui chevauche [d_ent, d_sor[ dans cet appartement, ou None."""
+    """Retourne le séjour en cours ou la réservation qui chevauche [d_ent, d_sor[ dans cet appartement, ou None."""
     df_s = charger("sejours")
     if df_s.empty or not {"Appartement", "Statut"}.issubset(df_s.columns):
         return None
-    for _, r in df_s[(df_s["Appartement"] == app) & (df_s["Statut"] == "En cours")].iterrows():
+    for _, r in df_s[df_s["Appartement"] == app].iterrows():
+        if statut_effectif(r) not in STATUTS_ACTIFS:
+            continue
         if exclure_id and str(r.get("id")) == str(exclure_id):
             continue
         e, s = parse_date(r.get("Date_Entree")), parse_date(r.get("Date_Sortie"))
@@ -1308,8 +1348,10 @@ def generer_registre_police_pdf(df_sejours: pd.DataFrame, periode_label: str) ->
 # =====================================================================
 # FORMULAIRES RÉUTILISÉS (enregistrement & modification d'un séjour)
 # =====================================================================
-def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 0, avec_scan: bool = False):
-    """Formulaire de nouveau client. Une seule version, utilisée par le tableau de bord et la page d'enregistrement."""
+def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 0, avec_scan: bool = False,
+                              reservation: bool = False):
+    """Formulaire de nouveau client ou de réservation (reservation=True : arrivée à une date future).
+    Une seule version, utilisée par le tableau de bord et la page d'enregistrement."""
     # Le formulaire n'est vidé qu'après un enregistrement réussi (avant, une simple erreur de saisie effaçait tout).
     gen = st.session_state.setdefault(f"gen_form_{cle}", 0)
     with st.form(f"form_enreg_{cle}_{gen}"):
@@ -1326,7 +1368,11 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
             piece = st.selectbox("Type de pièce", PIECES)
             pnum = st.text_input("N° de pièce *")
         with c3:
-            dent = st.date_input("Date d'entrée", value=aujourdhui())
+            if reservation:
+                demain = aujourdhui() + timedelta(days=1)
+                dent = st.date_input("Date d'arrivée prévue *", value=demain, min_value=demain, format="DD/MM/YYYY")
+            else:
+                dent = st.date_input("Date d'entrée", value=aujourdhui(), format="DD/MM/YYYY")
             nuits = st.number_input("Nombre de nuits *", min_value=1, step=1)
             if len(appartements) > 1:
                 app = st.selectbox("Appartement attribué", appartements, index=index_appart)
@@ -1359,7 +1405,8 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
             scan_file = s2.file_uploader("Ou importer une photo (JPG, PNG)", type=["png", "jpg", "jpeg"], key=f"scan_{cle}_{gen}")
             scan_img = scan_cam or scan_file
 
-        valider = st.form_submit_button("VALIDER L'ENREGISTREMENT ✅", use_container_width=True, type="primary")
+        valider = st.form_submit_button("ENREGISTRER LA RÉSERVATION 📅" if reservation else "VALIDER L'ENREGISTREMENT ✅",
+                                        use_container_width=True, type="primary")
 
     if not valider:
         return
@@ -1376,8 +1423,10 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
     conflit = conflit_reservation(app, dent, dsor)
     if conflit is not None:
         e, s = parse_date(conflit.get("Date_Entree")), parse_date(conflit.get("Date_Sortie"))
-        st.error(f"⛔ {app} est déjà réservé pour {conflit.get('Client_Nom', '')} du {e:%d/%m/%Y} au {s:%d/%m/%Y}.")
+        st.error(f"⛔ {app} est déjà pris par {conflit.get('Client_Nom', '')} du {e:%d/%m/%Y} au {s:%d/%m/%Y} "
+                 f"({statut_effectif(conflit).lower()}). Choisissez d'autres dates ou un autre appartement.")
         return
+    statut_initial = "Réservé" if dent > aujourdhui() else "En cours"
 
     params = parametres()
     total = round(int(nuits) * prix_nuitee(app, params))
@@ -1400,14 +1449,18 @@ def formulaire_enregistrement(cle: str, appartements: list, index_appart: int = 
         "Date_Entree": str(dent), "Date_Sortie": str(dsor), "Raison": rais_s, "Appartement": app,
         "Employe_Nom": enom, "Employe_Tel": etel,
         "Demarcheur_Nom": dnom.strip() or "Aucun", "Demarcheur_Tel": dtel.strip() or "Aucun",
-        "Montant_Total": total, "Commission": comm, "Mois": dent.strftime("%m-%Y"), "Statut": "En cours",
+        "Montant_Total": total, "Commission": comm, "Mois": dent.strftime("%m-%Y"), "Statut": statut_initial,
         "Paiement": statut_paiement, "Mode_Paiement": mode_paiement, "Piece_Scan_Path": piece_path,
     }
     if sauver(data, "sejours"):
-        notifier_nouvelle_occupation(app, nom.strip(), enom, f"{dent:%d/%m/%Y}", f"{dsor:%d/%m/%Y}")
+        est_resa = statut_initial == "Réservé"
+        notifier_nouvelle_occupation(app, nom.strip(), enom, f"{dent:%d/%m/%Y}", f"{dsor:%d/%m/%Y}", reservation=est_resa)
         st.session_state.appart_cible = None
         st.session_state[f"gen_form_{cle}"] = gen + 1  # nouveau formulaire vide
-        pause_et_relancer(message=f"✅ Séjour enregistré : {nom.strip()} – {app} – {fmt_f(total)}")
+        if est_resa:
+            pause_et_relancer(message=f"📅 Réservation enregistrée : {nom.strip()} – {app} – du {dent:%d/%m/%Y} au {dsor:%d/%m/%Y}")
+        else:
+            pause_et_relancer(message=f"✅ Séjour enregistré : {nom.strip()} – {app} – {fmt_f(total)}")
 
 
 def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None, avec_statut: bool = True) -> bool:
@@ -1447,8 +1500,10 @@ def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None,
             e_mode_p = st.selectbox("Mode de règlement", MODES_PAIEMENT, index=MODES_PAIEMENT.index(m_act) if m_act in MODES_PAIEMENT else 0)
             e_statut = None
             if avec_statut:
-                e_statut = st.selectbox("Statut du séjour", ["En cours", "Terminé"],
-                                        index=1 if str(row.get("Statut", "")).lower() == "terminé" else 0)
+                s_act = statut_effectif(row)
+                e_statut = st.selectbox("Statut du séjour", STATUTS_SEJOUR,
+                                        index=STATUTS_SEJOUR.index(s_act) if s_act in STATUTS_SEJOUR else 0,
+                                        help="Réservé / Confirmé : client pas encore arrivé (ne compte pas dans les bénéfices).")
         st.write("---")
         a1, a2 = st.columns(2)
         with a1:
@@ -1476,10 +1531,10 @@ def formulaire_edition_sejour(row: pd.Series, cle: str, appart_fixe: str = None,
                 e_comm = round(comm_initiale / nuits_val * int(e_nuits))
             st.info(f"💡 Montant recalculé pour {int(e_nuits)} nuit(s) : {fmt_f(e_montant)}")
         statut_final = e_statut or str(row.get("Statut", ""))
-        if statut_final == "En cours":
+        if statut_final in STATUTS_ACTIFS:
             conflit = conflit_reservation(e_app, e_dent, dsor, exclure_id=id_sej)
             if conflit is not None:
-                st.error(f"⛔ Conflit : {e_app} est déjà réservé pour {conflit.get('Client_Nom', '')} "
+                st.error(f"⛔ Conflit : {e_app} est déjà pris par {conflit.get('Client_Nom', '')} "
                          f"du {conflit.get('Date_Entree', '')} au {conflit.get('Date_Sortie', '')}.")
                 return False
         maj = {
@@ -1522,6 +1577,22 @@ st.markdown("""
         100% { box-shadow: 0 0 0 0 rgba(231,76,60,0); }
     }
     div.card-libre { background: linear-gradient(135deg, #2ecc71 0%, #27ae60 100%); }
+    div.card-reserve { background: linear-gradient(135deg, #3498db 0%, #1f4e9c 100%); }
+    div.card span.resa { display: inline-block; margin-top: 8px; padding: 3px 8px; border-radius: 6px;
+                         background: rgba(0,0,0,.22); font-size: 12px; font-weight: 600; }
+    .legende span { display: inline-block; margin: 2px 10px 2px 0; font-size: 13px; }
+    .legende i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 4px; vertical-align: -1px; }
+    .planning { overflow-x: auto; }
+    .planning table { border-collapse: collapse; width: 100%; font-size: 12px; }
+    .planning th, .planning td { border: 1px solid rgba(127,127,127,.25); padding: 4px 2px; text-align: center; min-width: 46px; }
+    .planning th { background: rgba(127,140,141,.12); font-weight: 600; }
+    .planning td.app { font-weight: 700; text-align: left; padding-left: 6px; min-width: 80px; }
+    .planning td.oc { background: #e67e22; color: #fff; }
+    .planning td.re { background: #5dade2; color: #fff; }
+    .planning td.co { background: #1f4e9c; color: #fff; }
+    .planning td.mt { background: #95a5a6; color: #fff; }
+    .planning td.li { background: rgba(46,204,113,.12); color: #27ae60; }
+    .planning th.auj { background: #f1c40f; color: #111; }
     div.card h3 { margin: 0 0 8px 0; font-size: 21px; font-weight: 700; text-shadow: 1px 1px 2px rgba(0,0,0,.2); }
     div.card p { margin: 0; font-size: 15px; font-weight: 600; text-transform: uppercase; }
     div.card small { opacity: .95; font-size: 13px; display: block; margin-top: 6px; line-height: 1.4; }
@@ -1625,6 +1696,7 @@ def deconnecter():
         except Exception:
             pass
     st.session_state.auth, st.session_state.role, st.session_state.user_name, st.session_state.login = False, None, "", ""
+    st.session_state.pop("derniere_activite", None)
     st.session_state.page_active = PAGES[0]
     time_mod.sleep(0.5)
     st.rerun()
@@ -1643,6 +1715,8 @@ else:
 
 if not st.session_state.auth:
     st.title("🔐 Résidence PARADISO")
+    if st.session_state.pop("_info_deconnexion", None):
+        st.info("🔒 Vous avez été déconnecté après une période d'inactivité. Reconnectez-vous pour continuer.")
     st.markdown("Connectez-vous avec **votre** identifiant personnel (demandez-le à la Direction).")
     col_login, _ = st.columns([1, 2])
     with col_login:
@@ -1709,6 +1783,22 @@ if compte_session.get("a_changer"):
     st.stop()
 
 
+def delai_deconnexion() -> int:
+    """Minutes d'inactivité avant déconnexion automatique (0 = jamais). Réglable dans ADMINISTRATION."""
+    return max(0, int(num(parametres().get("DECONNEXION_AUTO_MIN"), DECONNEXION_AUTO_DEFAUT)))
+
+
+# Déconnexion automatique : un poste de réception laissé ouvert ne reste pas accessible à n'importe qui.
+# Les rafraîchissements automatiques (toutes les 60 s) ne comptent pas comme une activité.
+_rerun_auto = st.session_state.pop("_rerun_auto", False)
+_derniere = st.session_state.get("derniere_activite")
+if _derniere and delai_deconnexion() and time_mod.time() - _derniere > delai_deconnexion() * 60:
+    st.session_state["_info_deconnexion"] = True
+    deconnecter()
+if not _rerun_auto or not _derniere:
+    st.session_state.derniere_activite = time_mod.time()
+
+
 # =====================================================================
 # APPLICATION (utilisateur connecté)
 # =====================================================================
@@ -1769,7 +1859,10 @@ if _notifs:
         recente = (now_bf - CONFIG["TZ_BF"].localize(datetime.strptime(n0["timestamp"], "%d/%m/%Y %H:%M"))) < timedelta(hours=24)
     except Exception:
         recente = False
-    if recente:
+    if recente and n0.get("type") == "reservation":
+        st.info(f"📅 **{n0['timestamp']}** : **{n0['appart']}** réservé par **{n0['employe']}** "
+                f"(client : **{n0['client']}**, du {n0['de']} au {n0['ds']}).")
+    elif recente:
         st.info(f"📢 **{n0['timestamp']}** : **{n0['appart']}** marqué **OCCUPÉ** par **{n0['employe']}** "
                 f"(client : **{n0['client']}**, du {n0['de']} au {n0['ds']}).")
 
@@ -1780,9 +1873,72 @@ for app_name, info in alertes:
              "Mettez fin au séjour ou prolongez-le.")
 
 
-def signature_etat(bl: dict, occ: dict, al: list) -> str:
+def quand_arrivee(r: dict) -> str:
+    j = (r["debut"] - aujourdhui()).days
+    if j == 1:
+        return "demain"
+    if j == 0:
+        return "aujourd'hui"
+    if j < 0:
+        return f"le {r['debut']:%d/%m/%Y} (date dépassée)"
+    return f"le {r['debut']:%d/%m/%Y}"
+
+
+def actions_reservation(r: dict, cle: str):
+    """Boutons d'une réservation : confirmer, check-in (le jour J), annuler (avec confirmation)."""
+    k = f"{cle}_{r['id_sej']}"
+    c1, c2, c3 = st.columns(3)
+    if r["statut"] == "Réservé":
+        if c1.button("✅ Oui, toujours d'actualité", key=f"rconf_{k}", type="primary", use_container_width=True):
+            patch_sejour(r["id_sej"], {"Statut": "Confirmé"}, action="Réservation confirmée")
+            pause_et_relancer(message=f"Réservation de {r['client']} confirmée ({r['appart']}).")
+    else:
+        c1.success("✔️ Confirmée")
+    if r["arrivee_due"]:
+        occupe_par = occupes.get(r["appart"])
+        bloque = r["appart"] in bloques or occupe_par is not None
+        if c2.button("🛎️ Client arrivé (check-in)", key=f"rin_{k}", use_container_width=True, disabled=bloque,
+                     type="primary" if r["statut"] == "Confirmé" else "secondary",
+                     help=("Libérez d'abord l'appartement (check-out du client précédent ou fin de maintenance)."
+                           if bloque else "Le séjour commence : il compte désormais dans les bénéfices.")):
+            patch_sejour(r["id_sej"], {"Statut": "En cours"}, action="Arrivée du client (check-in)")
+            notifier_nouvelle_occupation(r["appart"], r["client"], st.session_state.get("user_name", ""),
+                                         f"{r['debut']:%d/%m/%Y}", f"{r['fin']:%d/%m/%Y}")
+            pause_et_relancer(message=f"Bienvenue à {r['client']} : {r['appart']} est maintenant occupé.")
+    with c3.popover("❌ Non, annuler", use_container_width=True):
+        st.markdown(f"Annuler la réservation de **{r['client']}** ({r['appart']}, du {r['debut']:%d/%m/%Y} "
+                    f"au {r['fin']:%d/%m/%Y}) ?  \nL'appartement redeviendra **disponible** pour ces dates.")
+        if st.button("Oui, annuler la réservation", key=f"rann_{k}", type="primary", use_container_width=True):
+            patch_sejour(r["id_sej"], {"Statut": "Annulé"}, action="Réservation annulée")
+            save_chat_message(nouveau_message(
+                "text", f"❌ **RÉSERVATION ANNULÉE** par **{st.session_state.get('user_name', '')}** : {r['appart']} "
+                        f"(client : {r['client']}, du {r['debut']:%d/%m/%Y} au {r['fin']:%d/%m/%Y}) redevient disponible.",
+                sender="System"))
+            pause_et_relancer(message=f"Réservation annulée : {r['appart']} est de nouveau disponible pour ces dates.")
+
+
+# ---------- Réservations : question de la veille + arrivées du jour (visible sur toutes les pages) ----------
+resa_attention = [r for r in a_venir if r["a_confirmer"] or r["arrivee_due"]]
+for r in resa_attention:
+    with st.container(border=True):
+        tel = f" – Tél : {r['tel']}" if r["tel"] else ""
+        if r["a_confirmer"]:
+            st.warning(f"📅 **RÉSERVATION À CONFIRMER** : **{r['client']}** doit arriver **{quand_arrivee(r)}** "
+                       f"dans **{r['appart']}** (jusqu'au {r['fin']:%d/%m/%Y}){tel}.  \n"
+                       "👉 **Cette réservation est-elle toujours d'actualité ?** Appelez le client si besoin.")
+        elif r["en_retard"]:
+            st.warning(f"⏳ **CLIENT NON ARRIVÉ** : **{r['client']}** était attendu {quand_arrivee(r)} dans "
+                       f"**{r['appart']}**{tel}. Faites le check-in s'il arrive, sinon annulez la réservation.")
+        else:
+            st.info(f"🛎️ **ARRIVÉE ATTENDUE AUJOURD'HUI** : **{r['client']}** dans **{r['appart']}** "
+                    f"(jusqu'au {r['fin']:%d/%m/%Y}){tel}.")
+        actions_reservation(r, "bandeau")
+
+
+def signature_etat(bl: dict, occ: dict, al: list, av: list) -> str:
     """Résumé de l'état des appartements : s'il change, l'écran doit être rafraîchi."""
     parties = [f"M:{a}" for a in sorted(bl)]
+    parties += [f"R:{r['id_sej']}:{r['statut']}:{r['a_confirmer']}:{r['arrivee_due']}" for r in av]
     parties += [f"O:{a}:{i['id_sej']}:{i['retard']}:{i['depart_aujourdhui']}:{i['paiement']}" for a, i in sorted(occ.items())]
     parties += [f"A:{a}" for a, _ in al]
     return "|".join(parties)
@@ -1813,7 +1969,7 @@ def jouer_alarme(jeton: str):
     """, height=0)
 
 
-st.session_state.sig_etat = signature_etat(bloques, occupes, alertes)
+st.session_state.sig_etat = signature_etat(bloques, occupes, alertes, a_venir)
 _fragment = getattr(st, "fragment", None) or getattr(st, "experimental_fragment")
 
 
@@ -1822,11 +1978,18 @@ def veille_automatique():
     """Toutes les 60 s, sans recharger la page (les formulaires en cours de saisie ne sont plus effacés) :
     - si l'état a changé (nouveau client enregistré par un collègue, 10h55 atteint, check-out…), l'écran se met à jour ;
     - tant qu'une alerte est active, le son est rejoué chaque minute (sauf si « Couper le son » est activé)."""
-    bl, occ, _ = obtenir_etats()
+    derniere = st.session_state.get("derniere_activite")
+    if derniere and delai_deconnexion() and time_mod.time() - derniere > delai_deconnexion() * 60:
+        st.session_state["_rerun_auto"] = True
+        st.rerun()  # la page complète se relance et déconnecte l'utilisateur inactif
+    bl, occ, av = obtenir_etats()
     al = calculer_alertes(occ)
-    if signature_etat(bl, occ, al) != st.session_state.get("sig_etat"):
+    if signature_etat(bl, occ, al, av) != st.session_state.get("sig_etat"):
+        st.session_state["_rerun_auto"] = True
         st.rerun()
-    if al and not st.session_state.get("alarme_muette"):
+    # Réservation à confirmer : bip aussi, mais seulement en journée (8h-21h)
+    resa_a_confirmer = any(r["a_confirmer"] for r in av) and 8 <= maintenant().hour < 21
+    if (al or resa_a_confirmer) and not st.session_state.get("alarme_muette"):
         jouer_alarme(maintenant().strftime("%Y%m%d%H%M"))
 
 
@@ -1836,10 +1999,24 @@ veille_automatique()
 # =====================================================================
 # 1. TABLEAU DE BORD
 # =====================================================================
+def reservations_de(app: str) -> list:
+    return sorted((r for r in a_venir if r["appart"] == app), key=lambda r: r["debut"])
+
+
+def ligne_resa(app: str, exclure_due: bool = False) -> str:
+    """Petite mention « 📅 Réservé dès le … » sur la carte de l'appartement."""
+    futures = [r for r in reservations_de(app) if not (exclure_due and r["arrivee_due"])]
+    if not futures:
+        return ""
+    r = futures[0]
+    plus = f" (+{len(futures) - 1})" if len(futures) > 1 else ""
+    return f"<br><span class='resa'>📅 Réservé dès le {r['debut']:%d/%m}{plus}</span>"
+
+
 def carte_appartement(app: str) -> str:
     if app in bloques:
         return (f"<div class='card card-maintenance'><h3>{esc(app)}</h3><p>❌ Maintenance</p>"
-                f"<small>{esc(bloques[app])}</small></div>")
+                f"<small>{esc(bloques[app])}</small>{ligne_resa(app)}</div>")
     if app in occupes:
         info = occupes[app]
         paye = est_paye(info["paiement"])
@@ -1852,8 +2029,57 @@ def carte_appartement(app: str) -> str:
         else:
             classe, titre, detail = "card-occupe", "🔴 Occupé", f"Libre le :<br>{info['fin']}"
         return (f"<div class='card {classe}'><h3>{esc(app)}</h3><p>{titre}</p>"
-                f"<small>{esc(info['client'])}<br>{detail}</small>{badge}</div>")
-    return f"<div class='card card-libre'><h3>{esc(app)}</h3><p>🟢 Libre</p><small>Prêt à accueillir</small></div>"
+                f"<small>{esc(info['client'])}<br>{detail}</small>{badge}{ligne_resa(app)}</div>")
+    attendus = [r for r in reservations_de(app) if r["arrivee_due"]]
+    if attendus:
+        r = attendus[0]
+        etat = "✔️ confirmée" if r["statut"] == "Confirmé" else "à confirmer"
+        return (f"<div class='card card-reserve'><h3>{esc(app)}</h3><p>🔵 Arrivée attendue</p>"
+                f"<small>{esc(r['client'])}<br>Réservation {etat}<br>jusqu'au {r['fin']:%d/%m/%Y}</small>"
+                f"{ligne_resa(app, exclure_due=True)}</div>")
+    return (f"<div class='card card-libre'><h3>{esc(app)}</h3><p>🟢 Libre</p><small>Prêt à accueillir</small>"
+            f"{ligne_resa(app)}</div>")
+
+
+LEGENDE_HTML = ("<div class='legende'>"
+                "<span><i style='background:#27ae60'></i>Libre</span>"
+                "<span><i style='background:#5dade2'></i>Réservé</span>"
+                "<span><i style='background:#1f4e9c'></i>Réservation confirmée / arrivée attendue</span>"
+                "<span><i style='background:#e67e22'></i>Occupé</span>"
+                "<span><i style='background:#f1c40f'></i>Départ aujourd'hui</span>"
+                "<span><i style='background:#8e44ad'></i>Retard de libération</span>"
+                "<span><i style='background:#95a5a6'></i>Maintenance</span></div>")
+
+
+def planning_html(nb_jours: int = 14) -> str:
+    """Grille appartements × jours : qui dort où chaque nuit (nuit du jour J au J+1)."""
+    jours = [aujourdhui() + timedelta(days=i) for i in range(nb_jours)]
+    jours_fr = ["lun", "mar", "mer", "jeu", "ven", "sam", "dim"]
+    df_s = charger("sejours")
+    sejours = []
+    if not df_s.empty and "Statut" in df_s.columns:
+        for _, r in df_s.iterrows():
+            st_eff = statut_effectif(r)
+            e, s_ = parse_date(r.get("Date_Entree")), parse_date(r.get("Date_Sortie"))
+            if st_eff in STATUTS_ACTIFS and e and s_:
+                sejours.append((str(r.get("Appartement")), e, s_, st_eff, str(r.get("Client_Nom", ""))))
+    tete = "".join(f"<th class='{'auj' if j == aujourdhui() else ''}'>{jours_fr[j.weekday()]}<br>{j:%d/%m}</th>"
+                   for j in jours)
+    lignes = []
+    for app in CONFIG["APPARTEMENTS"]:
+        cellules = []
+        for j in jours:
+            occ = next((x for x in sejours if x[0] == app and x[1] <= j < x[2]), None)
+            if occ:
+                classe = {"En cours": "oc", "Réservé": "re", "Confirmé": "co"}[occ[3]]
+                nom = occ[4].split()[0] if occ[4].split() else "?"
+                cellules.append(f"<td class='{classe}' title='{esc(occ[4])} ({esc(occ[3])})'>{esc(nom[:9])}</td>")
+            elif app in bloques and j == aujourdhui():
+                cellules.append("<td class='mt' title='Maintenance'>🔧</td>")
+            else:
+                cellules.append("<td class='li'>·</td>")
+        lignes.append(f"<tr><td class='app'>{esc(app)}</td>{''.join(cellules)}</tr>")
+    return (f"<div class='planning'><table><tr><th>Appart.</th>{tete}</tr>{''.join(lignes)}</table></div>")
 
 
 if st.session_state.page_active == "🏠 Tableau de bord":
@@ -1864,11 +2090,16 @@ if st.session_state.page_active == "🏠 Tableau de bord":
     nb_occ = sum(1 for a in CONFIG["APPARTEMENTS"] if a in occupes)
     nb_maint = sum(1 for a in CONFIG["APPARTEMENTS"] if a in bloques and a not in occupes)
     nb_impayes = sum(1 for i in occupes.values() if not est_paye(i["paiement"]))
-    k1, k2, k3, k4 = st.columns(4)
+    k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Taux d'occupation", f"{nb_occ / nb_total:.0%}", f"{nb_occ}/{nb_total} occupés", delta_color="off")
     k2.metric("Appartements libres", nb_total - nb_occ - nb_maint)
-    k3.metric("En maintenance", nb_maint)
-    k4.metric("Séjours non payés", nb_impayes, delta_color="off")
+    k3.metric("Réservations à venir", len(a_venir))
+    k4.metric("En maintenance", nb_maint)
+    k5.metric("Séjours non payés", nb_impayes, delta_color="off")
+    nb_departs = sum(1 for i in occupes.values() if i["depart_aujourdhui"] or i["retard"])
+    nb_arrivees = sum(1 for r in a_venir if r["arrivee_due"])
+    st.caption(f"📌 **Aujourd'hui** : {nb_departs} départ(s) à gérer · {nb_arrivees} arrivée(s) attendue(s) · "
+               f"{sum(1 for r in a_venir if r['a_confirmer'])} réservation(s) à confirmer")
 
     # Recherche rapide
     search_query = st.text_input("🔍 Recherche rapide (nom, téléphone, appartement, n° de pièce)",
@@ -1911,15 +2142,33 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                 st.session_state.editing_search_id = None
                 st.rerun()
 
-    if a_venir:
-        with st.expander(f"📅 Réservations à venir ({len(a_venir)})", expanded=False):
+    st.markdown(LEGENDE_HTML, unsafe_allow_html=True)
+
+    with st.expander("🗓️ Planning des 14 prochains jours (occupations et réservations)", expanded=True):
+        st.markdown(planning_html(14), unsafe_allow_html=True)
+        st.caption("Chaque case = une nuit. Survolez une case pour voir le nom complet du client.")
+        if a_venir:
+            st.markdown(f"**📅 Réservations à venir ({len(a_venir)})**")
             st.dataframe(pd.DataFrame([{
                 "Appartement": r["appart"], "Client": r["client"], "Arrivée": f"{r['debut']:%d/%m/%Y}",
-                "Départ": f"{r['fin']:%d/%m/%Y}", "Paiement": r["paiement"]} for r in a_venir]),
+                "Départ": f"{r['fin']:%d/%m/%Y}", "Nuits": (r["fin"] - r["debut"]).days,
+                "État": "✔️ Confirmée" if r["statut"] == "Confirmé" else "🕓 À confirmer la veille",
+                "Paiement": r["paiement"], "Enregistrée par": r["employe"]} for r in a_venir]),
                 use_container_width=True, hide_index=True)
+        else:
+            st.caption("Aucune réservation à venir.")
 
     selected_app = st.session_state.selected_app
     st.markdown(f"### ⚙️ Contrôle : **{selected_app}**")
+
+    resas_app = reservations_de(selected_app)
+    if resas_app:
+        with st.expander(f"📅 Réservations de {selected_app} ({len(resas_app)})", expanded=True):
+            for r in resas_app:
+                etat = "✔️ confirmée" if r["statut"] == "Confirmé" else "🕓 à confirmer la veille"
+                st.markdown(f"**{r['client']}** – du **{r['debut']:%d/%m/%Y}** au **{r['fin']:%d/%m/%Y}** "
+                            f"({(r['fin'] - r['debut']).days} nuit(s)) – {etat} – {r['paiement']}")
+                actions_reservation(r, f"panneau_{selected_app}")
 
     # --- Appartement en maintenance ---
     if selected_app in bloques:
@@ -2000,6 +2249,9 @@ if st.session_state.page_active == "🏠 Tableau de bord":
                         else:
                             st.warning("Veuillez saisir le motif.")
 
+            with st.popover("📅 Réserver pour une date future", use_container_width=True):
+                formulaire_enregistrement(f"resa_occ_{selected_app}", [selected_app], reservation=True)
+
             st.write("")
             confirmer = st.checkbox("Je confirme le départ du client", key=f"conf_out_{selected_app}")
             if not paye:
@@ -2016,10 +2268,21 @@ if st.session_state.page_active == "🏠 Tableau de bord":
 
     # --- Appartement libre ---
     else:
-        st.success(f"L'appartement **{selected_app}** est libre.")
-        tab_reg, tab_maint = st.tabs(["📝 Enregistrer un client", "🔧 Mettre en maintenance"])
+        prochaine = next((r for r in resas_app if not r["arrivee_due"]), None)
+        if any(r["arrivee_due"] for r in resas_app):
+            st.info(f"🛎️ Un client est attendu dans **{selected_app}** : faites le check-in ci-dessus à son arrivée.")
+        else:
+            st.success(f"L'appartement **{selected_app}** est libre.")
+        if prochaine:
+            max_nuits = (prochaine["debut"] - aujourdhui()).days
+            st.caption(f"⚠️ Réservé à partir du {prochaine['debut']:%d/%m/%Y} : un client présent aujourd'hui "
+                       f"peut rester au plus **{max_nuits} nuit(s)**.")
+        tab_reg, tab_resa, tab_maint = st.tabs(["📝 Client présent (arrivée maintenant)",
+                                                "📅 Réservation (date future)", "🔧 Mettre en maintenance"])
         with tab_reg:
             formulaire_enregistrement(f"dash_{selected_app}", [selected_app])
+        with tab_resa:
+            formulaire_enregistrement(f"resa_{selected_app}", [selected_app], reservation=True)
         with tab_maint:
             with st.form(f"maint_form_{selected_app}"):
                 rais_m = st.text_area("Observations / motif du blocage", height=110, placeholder="Ex : panne de climatisation…")
@@ -2033,13 +2296,27 @@ if st.session_state.page_active == "🏠 Tableau de bord":
 # =====================================================================
 elif st.session_state.page_active == "📝 Enregistrement Client":
     st.header("📝 Nouvelle fiche client")
-    libres = [a for a in CONFIG["APPARTEMENTS"] if a not in bloques and a not in occupes]
-    if not libres:
-        st.error("⚠️ Tous les appartements sont occupés ou en maintenance.")
+    type_enreg = st.radio("Que voulez-vous faire ?", ["🛎️ Le client est là (arrivée maintenant)",
+                                                       "📅 Réserver pour une date future"], horizontal=True)
+    if type_enreg.startswith("📅"):
+        possibles = [a for a in CONFIG["APPARTEMENTS"] if a not in bloques]
+        st.caption("La réservation apparaîtra pour toute l'équipe dans le planning. La veille de l'arrivée, "
+                   "l'application demandera si elle est toujours d'actualité. Elle ne compte dans les bénéfices "
+                   "qu'à l'arrivée du client.")
+        if not possibles:
+            st.error("⚠️ Tous les appartements sont en maintenance.")
+        else:
+            st.markdown(planning_html(14), unsafe_allow_html=True)
+            st.write("")
+            formulaire_enregistrement("page_resa", possibles, avec_scan=True, reservation=True)
     else:
-        idx = libres.index(st.session_state.appart_cible) if st.session_state.appart_cible in libres else 0
-        st.caption(f"Appartements libres : {', '.join(libres)}")
-        formulaire_enregistrement("page", libres, idx, avec_scan=True)
+        libres = [a for a in CONFIG["APPARTEMENTS"] if a not in bloques and a not in occupes]
+        if not libres:
+            st.error("⚠️ Tous les appartements sont occupés ou en maintenance.")
+        else:
+            idx = libres.index(st.session_state.appart_cible) if st.session_state.appart_cible in libres else 0
+            st.caption(f"Appartements libres : {', '.join(libres)}")
+            formulaire_enregistrement("page", libres, idx, avec_scan=True)
 
 
 # =====================================================================
@@ -2058,29 +2335,33 @@ elif st.session_state.page_active == "🗂️ Historique des Séjours":
 
         f1, f2, f3 = st.columns([2, 1, 1])
         search_query = f1.text_input("🔍 Nom, téléphone, appartement ou n° de pièce")
-        filtre_statut = f2.selectbox("Statut", ["Tous", "En cours", "Terminé"])
+        filtre_statut = f2.selectbox("Statut", ["Tous"] + STATUTS_SEJOUR)
         filtre_paiement = f3.selectbox("Paiement", ["Tous", "Payé", "Non Payé"])
 
         df_filtered = filtrer_recherche(df_sejours, search_query)
-        if filtre_statut != "Tous" and "Statut" in df_filtered.columns:
-            df_filtered = df_filtered[df_filtered["Statut"] == filtre_statut]
+        if filtre_statut != "Tous" and "Statut" in df_filtered.columns and not df_filtered.empty:
+            df_filtered = df_filtered[df_filtered.apply(statut_effectif, axis=1) == filtre_statut]
         if filtre_paiement != "Tous" and "Paiement" in df_filtered.columns:
             masque_p = df_filtered["Paiement"].apply(est_paye).astype(bool)
             df_filtered = df_filtered[masque_p if filtre_paiement == "Payé" else ~masque_p]
 
         st.caption(f"{len(df_filtered)} séjour(s) affiché(s)")
 
+        # Le registre de police ne contient que les clients réellement arrivés (pas les réservations ni les annulations)
+        df_police = (df_filtered[~df_filtered.apply(statut_effectif, axis=1).isin(STATUTS_HORS_CA)]
+                     if not df_filtered.empty and "Statut" in df_filtered.columns else df_filtered)
         with st.expander("🚓 Registre de police officiel (pour les autorités)", expanded=False):
-            st.markdown("Registre des clients de la liste ci-dessus, à transmettre à la Police nationale.")
+            st.markdown("Registre des clients **arrivés** de la liste ci-dessus (sans les réservations), "
+                        "à transmettre à la Police nationale.")
             p1, p2 = st.columns(2)
             p1.download_button("📄 Registre de police (PDF)",
-                               data=generer_registre_police_pdf(df_filtered, "GLOBAL"),
+                               data=generer_registre_police_pdf(df_police, "GLOBAL"),
                                file_name=f"Registre_Police_Paradiso_{now_bf:%Y%m%d}.pdf",
                                mime="application/pdf", type="primary", use_container_width=True)
             cols_police = ["Client_Nom", "Date_Naissance", "Provenance", "Piece_Type", "Piece_Num", "Tel_Client",
                            "Date_Entree", "Date_Sortie", "Appartement", "Raison", "Employe_Nom"]
             p2.download_button("📊 Registre de police (CSV Excel)",
-                               data=df_filtered[[c for c in cols_police if c in df_filtered.columns]].to_csv(index=False, encoding="utf-8-sig"),
+                               data=df_police[[c for c in cols_police if c in df_police.columns]].to_csv(index=False, encoding="utf-8-sig"),
                                file_name=f"Registre_Police_Paradiso_{now_bf:%Y%m%d}.csv",
                                mime="text/csv", use_container_width=True)
 
@@ -2100,7 +2381,7 @@ elif st.session_state.page_active == "🗂️ Historique des Séjours":
             d1.metric("Appartement", str(selected_row.get("Appartement", "")))
             d2.metric("Montant", fmt_f(num(selected_row.get("Montant_Total")), " F"))
             d3.metric("Paiement", "Payé" if est_paye(selected_row.get("Paiement")) else "Non payé")
-            d4.metric("Statut", str(selected_row.get("Statut", "")))
+            d4.metric("Statut", statut_effectif(selected_row))
 
             d_e, d_s = parse_date(selected_row.get("Date_Entree")), parse_date(selected_row.get("Date_Sortie"))
             info_recu = {
@@ -2186,6 +2467,8 @@ elif st.session_state.page_active == "🛠️ Dépenses & Maintenance":
         st.markdown("##### État actuel")
         st.dataframe(pd.DataFrame([{"Appartement": a,
                                     "État": "❌ Maintenance" if a in bloques else ("🔴 Occupé" if a in occupes else "🟢 Libre"),
+                                    "Prochaine réservation": (f"{reservations_de(a)[0]['debut']:%d/%m/%Y} ({reservations_de(a)[0]['client']})"
+                                                              if reservations_de(a) else ""),
                                     "Motif": bloques.get(a, "")} for a in CONFIG["APPARTEMENTS"]]),
                      use_container_width=True, hide_index=True)
 
@@ -2266,7 +2549,7 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
                         CHAMPS_NUM = {"Montant", "Montant_Total", "Commission", "Cumul"}
                         CHAMPS_DATE = {"Date", "Date_Entree", "Date_Sortie", "Date_Naissance"}
                         CHOIX = {
-                            "Statut": ["En cours", "Terminé"] if onglet == "sejours" else ["Inaccessible", "Disponible (Fin de maintenance)"],
+                            "Statut": STATUTS_SEJOUR if onglet == "sejours" else ["Inaccessible", "Disponible (Fin de maintenance)"],
                             "Paiement": ["Non Payé", "Payé"], "Mode_Paiement": MODES_PAIEMENT, "Piece_Type": PIECES,
                             "Appartement": CONFIG["APPARTEMENTS"] + (["Général"] if onglet == "depenses" else []),
                         }
@@ -2436,6 +2719,15 @@ elif st.session_state.page_active == "⚙️ ADMINISTRATION":
                             nb += 1
                     st.cache_data.clear()
                     st.success(f"✅ {nb} réglage(s) mis à jour." if nb else "Aucun changement.")
+            st.markdown("##### 🔒 Sécurité")
+            with st.form("form_securite"):
+                delai = st.number_input("Déconnexion automatique après … minutes sans activité (0 = jamais)",
+                                        min_value=0, max_value=720, step=5, value=delai_deconnexion(),
+                                        help="Protège les fiches clients si un poste reste ouvert sans surveillance.")
+                if st.form_submit_button("💾 Enregistrer", use_container_width=True):
+                    enregistrer_parametre("DECONNEXION_AUTO_MIN", str(int(delai)))
+                    st.cache_data.clear()
+                    st.success("✅ Réglage enregistré." if delai else "✅ Déconnexion automatique désactivée.")
             st.markdown("##### Tarifs appliqués actuellement")
             st.dataframe(pd.DataFrame([{"Appartement": a, "Prix / nuit": fmt_f(prix_nuitee(a, params), " F"),
                                         "Origine": "propre" if num(params.get(f"PRIX_NUITEE:{a}"), 0) > 0 else "tarif général"}
