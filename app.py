@@ -29,7 +29,24 @@ import extra_streamlit_components as stx
 # =====================================================================
 # CONFIGURATION
 # =====================================================================
-st.set_page_config(page_title="Résidence PARADISO - Gestion", page_icon="🏢", layout="wide")
+# ---------------------------------------------------------------------
+# IMAGES DE LA RÉSIDENCE (dossier assets/ du dépôt GitHub)
+# ---------------------------------------------------------------------
+DOSSIER_APP = os.path.dirname(os.path.abspath(__file__))
+
+
+def _image(nom: str):
+    """Chemin d'une image du dossier assets/, ou None si le fichier n'est pas dans le dépôt."""
+    chemin = os.path.join(DOSSIER_APP, "assets", nom)
+    return chemin if os.path.exists(chemin) else None
+
+
+LOGO_APP = _image("logo_paradiso.png")         # logo complet (page de connexion, menu latéral)
+ICONE_APP = _image("icone_paradiso.png")       # icône carrée (onglet du navigateur)
+LOGO_PDF = _image("logo_pdf.jpg")              # logo sur fond blanc pour les PDF imprimés
+PHOTO_CHAMBRE = _image("chambre.jpg")          # photo d'une chambre (page de connexion)
+
+st.set_page_config(page_title="Résidence PARADISO - Gestion", page_icon=ICONE_APP or "🏢", layout="wide")
 
 
 def _secret(cle: str, defaut: str = "") -> str:
@@ -1096,20 +1113,38 @@ def pdf_vers_bytes(pdf: FPDF) -> bytes:
     return bytes(sortie)  # fpdf2 renvoie un bytearray
 
 
+def _logo_pdf(pdf: FPDF, x: float, y: float, w: float) -> float:
+    """Place le logo dans un PDF et renvoie sa hauteur en mm (0 si le fichier est absent)."""
+    if not LOGO_PDF:
+        return 0
+    try:
+        pdf.image(LOGO_PDF, x=x, y=y, w=w)
+        return w * 680 / 2039  # proportions du logo horizontal
+    except Exception:
+        return 0
+
+
 def _entete_residence(pdf: FPDF, titre: str):
-    pdf.set_font("Arial", "B", 20)
-    pdf.set_text_color(44, 62, 80)
-    pdf.cell(0, 12, clean_txt("RÉSIDENCE PARADISO"), ln=True, align="C")
+    h_logo = _logo_pdf(pdf, x=(210 - 70) / 2, y=10, w=70)
+    if h_logo:
+        pdf.set_y(10 + h_logo + 2)
+    else:
+        pdf.set_font("Arial", "B", 20)
+        pdf.set_text_color(142, 59, 31)
+        pdf.cell(0, 12, clean_txt("RÉSIDENCE PARADISO"), ln=True, align="C")
     pdf.set_font("Arial", "", 11)
     pdf.set_text_color(127, 140, 141)
     pdf.cell(0, 6, clean_txt(f"Téléphone de la résidence : {CONFIG['TEL_RESIDENCE']}"), ln=True, align="C")
     pdf.ln(5)
-    pdf.set_draw_color(189, 195, 199)
+    pdf.set_draw_color(142, 59, 31)
+    pdf.set_line_width(0.6)
     pdf.line(10, pdf.get_y(), 200, pdf.get_y())
+    pdf.set_line_width(0.2)
     pdf.ln(10)
     pdf.set_font("Arial", "B", 14)
-    pdf.set_text_color(0, 0, 0)
+    pdf.set_text_color(142, 59, 31)
     pdf.cell(0, 10, clean_txt(titre), ln=True, align="C")
+    pdf.set_text_color(0, 0, 0)
     pdf.ln(8)
 
 
@@ -1247,15 +1282,19 @@ def generer_recu_pdf(info: dict, appart: str) -> bytes:
 def generer_fiche_police_pdf(info: dict) -> bytes:
     pdf = FPDF()
     pdf.add_page()
+    avec_logo = bool(_logo_pdf(pdf, x=158, y=7, w=42))
+    pdf.set_y(10)
     pdf.set_font("Arial", "B", 10)
     pdf.cell(100, 5, clean_txt("RÉPUBLIQUE DU BURKINA FASO"))
-    pdf.cell(90, 5, clean_txt("RÉSIDENCE PARADISO"), align="R", ln=True)
+    pdf.cell(90, 5, "" if avec_logo else clean_txt("RÉSIDENCE PARADISO"), align="R", ln=True)
     pdf.set_font("Arial", "I", 9)
     pdf.cell(100, 5, clean_txt("Unité - Progrès - Justice"))
-    pdf.cell(90, 5, clean_txt("Ouagadougou, Burkina Faso"), align="R", ln=True)
+    pdf.cell(90, 5, "" if avec_logo else clean_txt("Ouagadougou, Burkina Faso"), align="R", ln=True)
     pdf.cell(100, 5, clean_txt("MINISTÈRE DE LA SÉCURITÉ INTÉRIEURE"))
-    pdf.cell(90, 5, clean_txt(f"Tél : {CONFIG['TEL_RESIDENCE']}"), align="R", ln=True)
-    pdf.cell(100, 5, clean_txt("DIRECTION DE LA POLICE NATIONALE"), ln=True)
+    pdf.cell(90, 5, clean_txt("Ouagadougou, Burkina Faso") if avec_logo else clean_txt(f"Tél : {CONFIG['TEL_RESIDENCE']}"),
+             align="R", ln=True)
+    pdf.cell(100, 5, clean_txt("DIRECTION DE LA POLICE NATIONALE"))
+    pdf.cell(90, 5, clean_txt(f"Tél : {CONFIG['TEL_RESIDENCE']}") if avec_logo else "", align="R", ln=True)
     pdf.ln(5)
     pdf.set_draw_color(44, 62, 80)
     pdf.set_line_width(0.8)
@@ -1305,6 +1344,8 @@ def generer_registre_police_pdf(df_sejours: pd.DataFrame, periode_label: str) ->
     pdf = FPDF(orientation="L", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=12)
     pdf.add_page()
+    _logo_pdf(pdf, x=10, y=7, w=36)
+    pdf.set_y(10)
     pdf.set_font("Arial", "B", 11)
     pdf.cell(0, 6, clean_txt("RÉPUBLIQUE DU BURKINA FASO - MINISTÈRE DE LA SÉCURITÉ INTÉRIEURE"), ln=True, align="C")
     pdf.set_font("Arial", "B", 14)
@@ -1714,12 +1755,20 @@ else:
     ouvrir_session(compte_actuel)
 
 if not st.session_state.auth:
-    st.title("🔐 Résidence PARADISO")
     if st.session_state.pop("_info_deconnexion", None):
         st.info("🔒 Vous avez été déconnecté après une période d'inactivité. Reconnectez-vous pour continuer.")
-    st.markdown("Connectez-vous avec **votre** identifiant personnel (demandez-le à la Direction).")
-    col_login, _ = st.columns([1, 2])
+    col_login, col_photo = st.columns([1, 1.5], gap="large")
+    with col_photo:
+        if PHOTO_CHAMBRE:
+            st.image(PHOTO_CHAMBRE, use_container_width=True,
+                     caption="Appartements meublés – climatisés, cuisine et salon équipés")
     with col_login:
+        if LOGO_APP:
+            st.image(LOGO_APP, width=260)
+        else:
+            st.title("🔐 Résidence PARADISO")
+        st.markdown("#### 🔐 Connexion")
+        st.markdown("Connectez-vous avec **votre** identifiant personnel (demandez-le à la Direction).")
         with st.form("login_form"):
             u = st.text_input("Identifiant")
             p = st.text_input("Mot de passe", type="password")
@@ -1807,8 +1856,10 @@ bloques, occupes, a_venir = obtenir_etats()
 now_bf = maintenant()
 
 # ---------- Barre latérale ----------
-st.sidebar.image("https://img.icons8.com/color/96/city-buildings.png", width=64)
-st.sidebar.markdown(f"### Résidence PARADISO\n👤 **{esc(st.session_state.user_name)}** (`{st.session_state.login}`)  \n"
+if LOGO_APP:
+    st.sidebar.image(LOGO_APP, width=190)
+_titre_menu = "" if LOGO_APP else "### Résidence PARADISO\n"
+st.sidebar.markdown(f"{_titre_menu}👤 **{esc(st.session_state.user_name)}** (`{st.session_state.login}`)  \n"
                     f"Rôle : `{st.session_state.role.upper()}`")
 st.sidebar.info(f"📍 Ouagadougou : {now_bf:%d/%m/%Y – %H:%M}")
 
